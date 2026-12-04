@@ -35,7 +35,10 @@ interface SqlServerParams {
   connectionTimeout?: number;
   /** The name that schema.json gave to connectionTimeout. */
   connectTimeout?: number;
-  /** Milliseconds that a query can last (15000 by default, 0 for no limit). */
+  /**
+   * Milliseconds that the driver waits for the first answer of the server to a query (15000 by default, 0 for no
+   * limit): tedious stops its timer when the first data arrive, so it does not limit the rest of the query.
+   */
   requestTimeout?: number;
   pool?: { max?: number; min?: number; idleTimeoutMillis?: number };
   /** The options of tedious (encrypt, trustServerCertificate, useUTC...). */
