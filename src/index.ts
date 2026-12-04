@@ -457,25 +457,35 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     if (!attempt.ended) {
       // (what the query does after this does not end the process again)
       attempt.ended = true;
-      try {
-        attempt.request?.cancel();
-      } catch {
-        // (a request that is not running)
-      }
+      this._cancel(attempt);
       this._release(attempt);
     }
     return super.kill(params, reason, options);
   }
 
-  /** Ends the attempt with an error, once: the next errors of the same attempt are not its end. */
+  /**
+   * Ends the attempt with an error, once: the next errors of the same attempt are not its end. Its query, if it
+   * is still running (the error is of its file, or of the pool), is cancelled: it would go on in the server until
+   * it ended or reached its requestTimeout.
+   */
   error(err: unknown, attempt = this.attemptState): void {
     if (attempt.ended) return;
     attempt.ended = true;
+    this._cancel(attempt);
     this._release(attempt);
     attempt.endOptions.end = 'error';
     attempt.endOptions.messageLog = `execute-sqlserver: ${err}`;
     attempt.endOptions.err_output = `execute-sqlserver: ${err}`;
     this.end(attempt.endOptions);
+  }
+
+  /** Asks the server to stop the query of an attempt. Nothing happens if it has ended. */
+  _cancel(attempt: Attempt): void {
+    try {
+      attempt.request?.cancel();
+    } catch {
+      // (a request that is not running)
+    }
   }
 
   _end(attempt = this.attemptState): void {

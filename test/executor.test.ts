@@ -468,6 +468,42 @@ describe('errors', () => {
     assert.equal(created[0].closes, 1);
   });
 
+  // Only a kill cancelled the query: after any other error the process ended, and its query went on in the
+  // server until it finished or reached its requestTimeout.
+  test('an error of the pool cancels the query that was running', async () => {
+    const { settled, created } = run({ command: 'WAITFOR DELAY "01:00"' }, [{ hang: true }]);
+    await until(() => created[0]?.requests.length === 1);
+    created[0].emit('error', new Error('Connection lost - read ECONNRESET'));
+    assert.equal(await settled, 'rejected');
+    assert.equal(created[0].cancels, 1);
+  });
+
+  test('an export whose file fails cancels its query', async () => {
+    // (a folder where the file should be: it cannot be opened)
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-sqlserver-test-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (const param of ['fileExport', 'csvFileExport', 'xlsxFileExport']) {
+      const {
+        process: proc,
+        state,
+        settled,
+        created
+      } = run({ command: 'SELECT * FROM big', [param]: dir }, [{ hang: true }]);
+      assert.equal(await settled, 'rejected');
+      assert.match(String(proc.err_output), /EISDIR/);
+      assert.equal(created[0].cancels, 1);
+      await sleep(20);
+      assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    }
+  });
+
+  test('a query that ends is not cancelled', async () => {
+    const { settled, created } = run({ command: 'SELECT 1' }, [{ recordsets: [[{ one: 1 }]] }]);
+    assert.equal(await settled, 'resolved');
+    await until(() => created[0].closes === 1);
+    assert.equal(created[0].cancels, 0);
+  });
+
   test('without a query, the process fails and no connection is opened', async () => {
     const { process: proc, state, settled, created } = run({}, [{ recordsets: [] }]);
     assert.equal(await settled, 'rejected');
