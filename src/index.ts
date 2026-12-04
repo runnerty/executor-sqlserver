@@ -139,7 +139,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
         await fsp.access(params.command_file, fs.constants.R_OK);
         params.command = await fsp.readFile(params.command_file, 'utf8');
       } catch (err) {
-        throw new Error(`Load SQLFile: ${err}`);
+        throw new Error(`Load SQLFile: ${err}`, { cause: err });
       }
     }
 
