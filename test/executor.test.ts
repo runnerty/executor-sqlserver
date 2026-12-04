@@ -395,6 +395,13 @@ describe('the query is interpreted once', () => {
     assert.deepEqual(created[0].queries, ["SELECT * FROM users WHERE name = 'luis' AND id = 7"]);
   });
 
+  // (the params were interpreted before the args were known: the function failed without its value)
+  test('a function of an inline query that needs an arg has it', async () => {
+    const { settled, created } = run({ command: 'SELECT @NUMBER(@GV(ID)) AS id', args: { ID: '7' } }, answer);
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, ['SELECT 7 AS id']);
+  });
+
   test('an arg that takes its value from data is data, in an inline query and in a file', async () => {
     process.env.RUNNERTY_TEST_SECRET = 's3cr3t';
     const file = tmpFile('args.sql');

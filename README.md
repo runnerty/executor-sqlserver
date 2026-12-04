@@ -184,7 +184,6 @@ SELECT * FROM @GV(TABLE) WHERE year = @GV(YEAR)
 ```
 
 - A value between single quotes is not replaced (`'@GV(NAME)'` stays as it is): write `@GVQ(NAME)`.
-- The params of a process are interpreted before its `args` are known: an expression of an inline `command` that fails without a value (`@NUMBER(@GV(ID))`) needs a `command_file`.
 - What comes from outside the plan is data: the expressions that it contains are not evaluated (`@ENV(SECRET)` inside a row reaches the query as that text).
 - **Neither `@GV` nor `@GVQ` escape the value.** `@GVQ` only puts the quotes: a value with a quote in it ends the text and the rest is read as SQL (`o'brien' OR '1'='1`). Use them for what the plan itself decides (a date, the name of a table, a number that it computes), and `inputs` for the rest.
 - The interpreter has no function that escapes a text for SQL Server: `@GVESCAPE` and `@ESCAPE` put a backslash before a quote, which SQL Server does not read as an escape (it doubles the quote). There is no safe way to write a value from outside in the text of the query.

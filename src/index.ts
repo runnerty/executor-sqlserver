@@ -134,6 +134,11 @@ const jsonArrayStream = (): Transform => {
 class sqlServerExecutor extends Executor<SqlServerParams> {
   /** The execution that is running (or the last one). */
   attemptState: Attempt = newAttempt();
+  /**
+   * The query is interpreted here, once, with its args (see prepareQuery): module-core gives it as it is written.
+   * (Interpreted before, with the values of the process only, a function that needs an arg failed.)
+   */
+  override rawParams = ['command'];
 
   override async exec(params: SqlServerParams): Promise<void> {
     // Every execution has its own state: a retry starts as the first attempt did.
