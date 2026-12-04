@@ -20,6 +20,8 @@ Through NPM
 npm i @runnerty/executor-sqlserver
 ```
 
+Version 5 of this module is for Runnerty 4 (Node.js 22.13 or later). With Runnerty 3, install version 4: `npm i @runnerty/executor-sqlserver@4`.
+
 You can also add modules to your project with [runnerty]
 
 ```bash
@@ -73,18 +75,18 @@ Add in [config.json]:
 | password               | The password of that sqlserver user.                                                                                                     |
 | database               | Name of the database to use for this connection. (Optional)                                                                              |
 | server                 | The hostname of the database you are connecting to.                                                                                      |
-| port                   | The port number to connect to. (Default: 3306)                                                                                           |
+| port                   | The port number to connect to. (Default: 1433)                                                                                           |
 | domain                 | Once you set domain, driver will connect to SQL Server using domain login.                                                               |
 | connectionTimeout      | Connection timeout in ms (default: 15000).                                                                                               |
 | requestTimeout         | Request timeout in ms (default: 15000).                                                                                                  |
 | pool.max               | The maximum number of connections there can be in the pool (default: 10).                                                                |
 | pool.min               | The minimum of connections there can be in the pool (default: 0).                                                                        |
-| pool.idleTimeoutMillis | The Number of milliseconds before closing an unused connection default: 30000).                                                          |
+| pool.idleTimeoutMillis | The Number of milliseconds before closing an unused connection (default: 60000).                                                         |
 | ssh.host               | Hostname or IP address of the ssh server.                                                                                                |
 | ssh.port               | Port number of the ssh server.                                                                                                           |
 | ssh.username           | Username for authentication on the ssh server.                                                                                           |
 | ssh.password           | Password for password-based user authentication on the ssh server.                                                                       |
-| ssh.privateKey         | Buffer or string that contains a private key for either key-based or hostbased user authentication (OpenSSH format).                     |
+| ssh.privateKey         | Path of the file of a private key for either key-based or hostbased user authentication (OpenSSH format).                                |
 | ssh.passphrase         | For an encrypted private key, this is the passphrase used to decrypt it.                                                                 |
 | ssh.srcHost            | Hostname or IP address of the source server for outbound forwarding.                                                                     |
 | ssh.srcPort            | Port number of the source server for outbound forwarding.                                                                                |
@@ -104,7 +106,7 @@ Add in [plan.json]:
 ```json
 {
   "id": "sqlserver_default",
-  "command": "SELECT NOW()"
+  "command": "SELECT GETDATE()"
 }
 ```
 
@@ -188,7 +190,7 @@ For file upload you must indicate the path of the csv file to be loaded in the `
 ```json
 {
   "id": "sqlserver_default",
-  "localInFile": "/sample.csv"
+  "localInFile": "/sample.csv",
   "tableName": "dbo.TABLE_NAME"
 }
 ```

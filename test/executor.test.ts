@@ -1,0 +1,782 @@
+import { test, describe, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import sql = require('mssql');
+import Excel = require('exceljs');
+import { Server as SshServer, utils as sshUtils } from 'ssh2';
+import type { ExecutorProcess } from '@runnerty/module-core';
+import SqlServerExecutor = require('../src/index');
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+const until = async (condition: () => boolean, ms = 3000): Promise<void> => {
+  const limit = Date.now() + ms;
+  while (!condition()) {
+    if (Date.now() > limit) throw new Error('timed out waiting');
+    await sleep(5);
+  }
+};
+
+/** What a pool of the fake does: how it connects, and what its queries answer. */
+interface Script {
+  connectError?: Error;
+  /** The recordsets of the query (a list of rows each one). */
+  recordsets?: Record<string, unknown>[][];
+  rowsAffected?: number[];
+  /** The query fails with it, after the rows. */
+  error?: Error;
+  /** The query does not answer until the test (or a cancel) says so. */
+  hang?: boolean;
+  /** The pool connects by TCP to its server and port, and says "ping": what answers must say "pong". */
+  viaTcp?: boolean;
+}
+
+const cancelError = (): Error => Object.assign(new Error('Canceled.'), { code: 'ECANCEL' });
+
+// A request of mssql: as a promise without stream, or by events (row, recordset, error and always done) with it.
+class FakeRequest extends EventEmitter {
+  stream: boolean | null = null;
+  query$?: string;
+  table?: sql.Table;
+  /** For a query that hangs: what makes it answer (rows or an error). */
+  answer?: (outcome: { recordsets?: Record<string, unknown>[][]; error?: Error }) => void;
+  private settled = false;
+
+  constructor(
+    readonly pool: FakePool,
+    private readonly script: Script
+  ) {
+    super();
+  }
+
+  query(command: string): Promise<unknown> {
+    this.query$ = command;
+    this.pool.queries.push(command);
+    if (this.stream === null) this.stream = Boolean(this.pool.config.stream);
+    return new Promise((resolve, reject) => {
+      this.answer = ({ recordsets = [], error }) => {
+        if (this.settled) return;
+        this.settled = true;
+        if (this.stream) {
+          for (const recordset of recordsets) {
+            this.emit('recordset', {});
+            for (const row of recordset) this.emit('row', row);
+          }
+          if (error) this.emit('error', error);
+          this.emit('done', { rowsAffected: this.script.rowsAffected || [] });
+          return resolve(undefined);
+        }
+        if (error) return reject(error);
+        const sets = recordsets.map(rows =>
+          Object.assign([...rows], {
+            columns: {},
+            toTable: (name: string) => {
+              const table = new sql.Table(name);
+              for (const column of Object.keys(rows[0] || { id: 0, name: '' })) {
+                table.columns.add(column, sql.NVarChar(50), { nullable: true });
+              }
+              return table;
+            }
+          })
+        );
+        resolve({ recordsets: sets, recordset: sets[0], rowsAffected: this.script.rowsAffected || [], output: {} });
+      };
+      if (!this.script.hang) {
+        // (a moment later, as the answer of a server)
+        setTimeout(() => this.answer?.({ recordsets: this.script.recordsets, error: this.script.error }), 10);
+      }
+    });
+  }
+
+  async bulk(table: sql.Table): Promise<{ rowsAffected: number }> {
+    this.table = table;
+    return { rowsAffected: table.rows.length };
+  }
+
+  cancel(): void {
+    this.pool.cancels++;
+    this.answer?.({ error: cancelError() });
+  }
+
+  // As mssql: the rows of the request as a stream (with back pressure), piped to the destination.
+  pipe(writable: NodeJS.WritableStream): NodeJS.WritableStream {
+    this.stream = true;
+    const readable = new Readable({ objectMode: true, read() {} });
+    this.on('row', row => readable.push(row));
+    this.on('error', err => readable.destroy(err));
+    this.on('done', () => readable.push(null));
+    readable.on('error', err => (writable as unknown as { destroy(err: Error): void }).destroy(err));
+    return readable.pipe(writable);
+  }
+}
+
+// A pool of mssql: it connects (or not), gives requests, and refuses to close while it is connecting.
+class FakePool extends EventEmitter {
+  closes = 0;
+  cancels = 0;
+  connecting = false;
+  connected = false;
+  queries: string[] = [];
+  requests: FakeRequest[] = [];
+  socket?: net.Socket;
+
+  constructor(
+    readonly config: sql.config,
+    private readonly script: Script
+  ) {
+    super();
+  }
+
+  async connect(): Promise<this> {
+    this.connecting = true;
+    try {
+      if (this.script.viaTcp) {
+        const socket = net.connect(this.config.port as number, this.config.server);
+        this.socket = socket;
+        await new Promise<void>((resolve, reject) => {
+          socket.once('error', reject);
+          socket.once('data', data => (String(data) === 'pong' ? resolve() : reject(new Error(`said ${data}`))));
+          socket.write('ping');
+        });
+      } else {
+        await sleep(10);
+        if (this.script.connectError) throw this.script.connectError;
+      }
+      this.connected = true;
+      return this;
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.connecting)
+      throw Object.assign(new Error('Cannot close a pool while it is connecting'), { code: 'ECONNECTING' });
+    this.closes++;
+    this.connected = false;
+    this.socket?.end();
+  }
+
+  request(): FakeRequest {
+    const request = new FakeRequest(this, this.script);
+    this.requests.push(request);
+    return request;
+  }
+}
+
+const ConnectionPool = sql.ConnectionPool;
+const tmpFiles: string[] = [];
+const tmpFile = (name: string): string => {
+  const file = path.join(os.tmpdir(), `runnerty-sqlserver-test-${process.pid}-${name}`);
+  tmpFiles.push(file);
+  return file;
+};
+const cleanups: (() => unknown)[] = [];
+
+afterEach(async () => {
+  (sql as any).ConnectionPool = ConnectionPool;
+  for (const file of tmpFiles.splice(0)) fs.rmSync(file, { force: true });
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+});
+
+/** A port where nothing listens. */
+const freePort = async (): Promise<number> => {
+  const server = net.createServer().listen(0, '127.0.0.1');
+  await EventEmitter.once(server, 'listening');
+  const port = (server.address() as net.AddressInfo).port;
+  await new Promise(resolve => server.close(resolve));
+  return port;
+};
+
+const CONFIG = {
+  id: 'sqlserver_default',
+  type: '@runnerty-executor-sqlserver',
+  server: 'db',
+  user: 'sa',
+  password: 'x'
+};
+
+// Drives the executor the way runnerty does: execMain(resolve, reject). `scripts`: what the pool of each attempt
+// does (the last one, for the next attempts). `fake: false` leaves the real ConnectionPool of mssql.
+function run(
+  exec: Record<string, unknown>,
+  scripts: Script[],
+  over: Partial<ExecutorProcess> = {},
+  { config = {}, fake = true }: { config?: Record<string, unknown>; fake?: boolean } = {}
+) {
+  const state = { ended: 0, errored: 0, retried: 0 };
+  const created: FakePool[] = [];
+  if (fake) {
+    (sql as any).ConnectionPool = function (config: sql.config) {
+      const pool = new FakePool(config, scripts[created.length] || scripts[scripts.length - 1]);
+      created.push(pool);
+      return pool;
+    };
+  }
+  const proc: ExecutorProcess = {
+    id: 'P',
+    name: 'P',
+    uId: 'P_uid',
+    exec: { id: 'sqlserver_default', ...exec },
+    values: () => ({ WHO: 'ana' }),
+    loadExecutorConfig: () => Promise.resolve({ ...CONFIG, ...config }),
+    end: async () => {
+      state.ended++;
+    },
+    error: async () => {
+      state.errored++;
+    },
+    retry: () => {
+      state.retried++;
+    },
+    time_out: () => {},
+    ...over
+  };
+  const executor = new SqlServerExecutor({
+    logger: { log: () => {} },
+    checkExecutorParams: () => {},
+    runtime: {},
+    process: proc
+  });
+  const settled = new Promise<string>(resolve => {
+    executor.execMain(
+      () => resolve('resolved'),
+      () => resolve('rejected')
+    );
+  });
+  return { executor, process: proc, state, settled, created };
+}
+
+describe('queries', () => {
+  test('the rows are the data of the process, with the values of the first one', async () => {
+    const rows = [
+      { id: 1, name: 'ana' },
+      { id: 2, name: 'luis' }
+    ];
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run({ command: 'SELECT * FROM users WHERE name <> @GVQ(WHO)' }, [{ recordsets: [rows], rowsAffected: [2] }]);
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+    assert.deepEqual(JSON.parse(String(proc.data_output)), rows);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_AFFECTEDROWS, 2);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_FIRSTROW, '{"id":1,"name":"ana"}');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_FIRSTROW_NAME, 'ana');
+    // The query was interpreted with the values of the process, and its connection released:
+    const [pool] = created;
+    assert.deepEqual(pool.queries, ["SELECT * FROM users WHERE name <> 'ana'"]);
+    assert.equal(proc.command_executed, "SELECT * FROM users WHERE name <> 'ana'");
+    await until(() => pool.closes === 1);
+  });
+
+  test('the config is the one of mssql, with the defaults of the module', async () => {
+    const { settled, created } = run({ command: 'SELECT 1' }, [{ recordsets: [[{ one: 1 }]] }], undefined, {
+      config: { database: 'master', options: { useUTC: false }, pool: { max: 3 } }
+    });
+    assert.equal(await settled, 'resolved');
+    const config = created[0].config;
+    assert.equal(config.server, 'db');
+    assert.equal(config.port, 1433);
+    assert.equal(config.database, 'master');
+    assert.equal(config.user, 'sa');
+    assert.deepEqual(config.pool, { max: 3, min: 0, idleTimeoutMillis: 60000 });
+    assert.deepEqual(config.options, { encrypt: false, enableArithAbort: true, appName: 'Runnerty', useUTC: false });
+  });
+
+  test('the timeouts of the connection and of a query are given to mssql (also as connectTimeout)', async () => {
+    const { settled, created } = run({ command: 'SELECT 1' }, [{ recordsets: [] }], undefined, {
+      config: { port: '1444', connectTimeout: 2000, requestTimeout: 1500 }
+    });
+    assert.equal(await settled, 'resolved');
+    assert.equal(created[0].config.port, 1444);
+    assert.equal(created[0].config.connectionTimeout, 2000);
+    assert.equal(created[0].config.requestTimeout, 1500);
+  });
+
+  test('every recordset of the query has its values', async () => {
+    const { process: proc, settled } = run({ command: 'SELECT 1; SELECT 2; UPDATE t SET a = 1' }, [
+      { recordsets: [[{ a: 1 }, { a: 2 }], [{ b: 'x' }]], rowsAffected: [2, 1, 5] }
+    ]);
+    assert.equal(await settled, 'resolved');
+    const out = proc.extra_output as Record<string, unknown>;
+    assert.deepEqual(JSON.parse(String(proc.data_output)), [{ a: 1 }, { a: 2 }]);
+    assert.equal(out.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(out.PROCESS_EXEC_DB_COUNTROWS_1, 1);
+    assert.equal(out.PROCESS_EXEC_DATA_OUTPUT_1, '[{"b":"x"}]');
+    assert.equal(out.PROCESS_EXEC_DB_FIRSTROW_1_B, 'x');
+    assert.equal(out.PROCESS_EXEC_DB_AFFECTEDROWS, 2);
+    assert.equal(out.PROCESS_EXEC_DB_AFFECTEDROWS_2, 5);
+  });
+
+  test('a query without rows gives the rows it changed', async () => {
+    const { process: proc, settled } = run({ command: 'UPDATE users SET active = 1' }, [
+      { recordsets: [], rowsAffected: [3] }
+    ]);
+    assert.equal(await settled, 'resolved');
+    assert.equal(proc.data_output, '');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, '0');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_AFFECTEDROWS, 3);
+  });
+
+  test('the query can be in a file, also one that cannot be written', async () => {
+    const file = tmpFile('query.sql');
+    fs.writeFileSync(file, 'SELECT 1 AS one', { mode: 0o444 });
+    const { settled, created } = run({ command_file: file }, [{ recordsets: [[{ one: 1 }]] }]);
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, ['SELECT 1 AS one']);
+  });
+
+  test('a CSV file is loaded into a table (BULK INSERT)', async () => {
+    const file = tmpFile('load.csv');
+    fs.writeFileSync(file, 'id,name\n1,ana\n2,NULL\n');
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ localInFile: file, tableName: 'dbo.users' }, [{ recordsets: [[]] }]);
+    assert.equal(await settled, 'resolved');
+    const request = created[0].requests[0];
+    assert.equal(request.query$, 'SELECT TOP(0) * FROM dbo.users');
+    assert.equal(request.table?.name, 'users');
+    assert.deepEqual(request.table?.rows, [
+      ['1', 'ana'],
+      ['2', null]
+    ]);
+    assert.equal(proc.command_executed, 'BULK INSERT');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_AFFECTEDROWS, 2);
+    await until(() => created[0].closes === 1);
+  });
+});
+
+describe('errors', () => {
+  test('a query that fails ends the process with its error, once, and releases its connection', async () => {
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run({ command: 'SELECT * FROM nowhere' }, [{ error: new Error("Invalid object name 'nowhere'.") }]);
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(proc.err_output, "execute-sqlserver: Error: Invalid object name 'nowhere'.");
+    assert.equal(created[0].closes, 1);
+  });
+
+  test('a server that cannot be reached fails the process', async () => {
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run({ command: 'SELECT 1' }, [
+      { connectError: new Error('Failed to connect to db:1433 - Could not connect (sequence)') }
+    ]);
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /Failed to connect to db:1433/);
+    assert.equal(created[0].queries.length, 0);
+  });
+
+  test('an error of the pool ends the process once', async () => {
+    const { state, settled, created } = run({ command: 'SELECT 1' }, [{ hang: true }]);
+    await until(() => created[0]?.requests.length === 1);
+    created[0].emit('error', new Error('Connection lost - read ECONNRESET'));
+    created[0].emit('error', new Error('again'));
+    created[0].requests[0].answer?.({ error: new Error('Connection lost') });
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(created[0].closes, 1);
+  });
+
+  test('without a query, the process fails and no connection is opened', async () => {
+    const { process: proc, state, settled, created } = run({}, [{ recordsets: [] }]);
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /dont have command or command_file or localInFile/);
+    assert.equal(created.length, 0);
+  });
+
+  test('a file to load that does not exist fails the process before it connects', async () => {
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ localInFile: '/not/there.csv', tableName: 't' }, [{ recordsets: [] }]);
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /localInFile not exists: \/not\/there.csv/);
+    assert.equal(created.length, 0);
+  });
+
+  test('a folder to export to that does not exist fails the process before it connects', async () => {
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ command: 'SELECT 1', fileExport: path.join(os.tmpdir(), 'runnerty-not-there', 'rows.json') }, [
+      { recordsets: [[{ one: 1 }]] }
+    ]);
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /ENOENT/);
+    assert.equal(created.length, 0);
+  });
+
+  test('a killed process (its timeout) stops its query, releases its connection, and ends once', async () => {
+    const { executor, state, settled, created } = run({ command: 'WAITFOR DELAY "01:00"' }, [{ hang: true }]);
+    await until(() => created[0]?.requests.length === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    await sleep(30);
+    assert.equal(created[0].cancels, 1);
+    assert.equal(created[0].closes, 1);
+    // (the query that was cancelled fails late: it is not another end)
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+
+  test('a process killed while it connects closes its pool when it has connected', async () => {
+    const { executor, state, settled, created } = run({ command: 'SELECT 1' }, [{ recordsets: [[{ one: 1 }]] }]);
+    await until(() => created[0]?.connecting);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    await until(() => created[0].closes === 1);
+    await sleep(30);
+    assert.equal(created[0].queries.length, 0);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
+describe('connections', () => {
+  // A server that accepts connections and never answers, as a SQL Server that does not finish its login.
+  const silentServer = async (): Promise<{ port: number; sockets: net.Socket[] }> => {
+    const sockets: net.Socket[] = [];
+    const server = net.createServer(socket => sockets.push(socket)).listen(0, '127.0.0.1');
+    await EventEmitter.once(server, 'listening');
+    cleanups.push(() => {
+      for (const socket of sockets) socket.destroy();
+      return new Promise(resolve => server.close(resolve));
+    });
+    return { port: (server.address() as net.AddressInfo).port, sockets };
+  };
+
+  // With the real mssql. The global pool of mssql (sql.connect) is shared: the second process used the
+  // connection (and the server) of the first one.
+  test('two processes at the same time connect each one to its own server', async () => {
+    const first = await silentServer();
+    const second = await silentServer();
+    const config = { server: '127.0.0.1', connectionTimeout: 400 };
+    const a = run({ command: 'SELECT 1' }, [], undefined, { fake: false, config: { ...config, port: first.port } });
+    const b = run({ command: 'SELECT 1' }, [], undefined, { fake: false, config: { ...config, port: second.port } });
+    assert.equal(await a.settled, 'rejected');
+    assert.equal(await b.settled, 'rejected');
+    assert.equal(first.sockets.length, 1);
+    assert.equal(second.sockets.length, 1);
+    assert.match(String(b.process.err_output), new RegExp(`Failed to connect to 127.0.0.1:${second.port} in 400ms`));
+  });
+
+  test('a port where nothing listens fails the process (real mssql)', async () => {
+    const port = await freePort();
+    const {
+      process: proc,
+      state,
+      settled
+    } = run({ command: 'SELECT 1' }, [], undefined, {
+      fake: false,
+      config: { server: '127.0.0.1', port }
+    });
+    assert.equal(await settled, 'rejected');
+    await sleep(20);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /ECONNREFUSED|Could not connect/);
+  });
+});
+
+describe('retries', () => {
+  test('a retry runs the query again, and can end well', async () => {
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT 1 AS one' },
+      [{ connectError: new Error('Failed to connect') }, { recordsets: [[{ one: 1 }]] }],
+      { retries: 2, retry_delay: '30ms' }
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+    assert.equal(created.length, 2);
+    assert.deepEqual(JSON.parse(String(proc.data_output)), [{ one: 1 }]);
+    // Every attempt used its own pool, and released it:
+    await until(() => created[1].closes === 1);
+  });
+
+  test('when every attempt fails, the process fails after the last one', async () => {
+    const { state, settled, created } = run({ command: 'SELECT 1' }, [{ error: new Error('Deadlock') }], {
+      retries: 2,
+      retry_delay: '20ms'
+    });
+    assert.equal(await settled, 'rejected');
+    assert.equal(created.length, 3);
+    assert.equal(state.retried, 2);
+    assert.equal(state.ended, 0);
+    await until(() => created.every(pool => pool.closes === 1));
+  });
+
+  test('what a previous attempt does late does not end the next one', async () => {
+    const { state, settled, created } = run({ command: 'SELECT 1' }, [{ hang: true }], {
+      retries: 1,
+      retry_delay: '20ms'
+    });
+    await until(() => created[0]?.requests.length === 1);
+    created[0].emit('error', new Error('Connection lost'));
+    await until(() => created[1]?.requests.length === 1);
+
+    // The first query answers at last: it is not the one that the process is waiting for.
+    created[0].requests[0].answer?.({ recordsets: [[{ late: true }]] });
+    await sleep(30);
+    assert.equal(state.ended, 0);
+
+    created[1].requests[0].answer?.({ recordsets: [[{ one: 1 }]] });
+    assert.equal(await settled, 'resolved');
+    assert.equal(state.ended, 1);
+  });
+
+  test('a retry of an export writes its file again', async () => {
+    const file = tmpFile('retry.csv');
+    const { state, settled } = run(
+      { command: 'SELECT 1 AS one', csvFileExport: file },
+      [{ recordsets: [[{ one: 1 }]], error: new Error('Connection lost') }, { recordsets: [[{ one: 1 }]] }],
+      { retries: 1, retry_delay: '20ms' }
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'one\n1');
+  });
+});
+
+describe('exports to a file', () => {
+  const rows = [
+    { id: 1, name: 'ana' },
+    { id: 2, name: 'luis' }
+  ];
+
+  // The process ends when its file is complete: what its end reads is the whole file.
+  const readAtEnd = (file: string, encoding?: BufferEncoding) => {
+    const seen: { content?: string | Buffer } = {};
+    return {
+      seen,
+      end: async () => {
+        seen.content = fs.readFileSync(file, encoding);
+      }
+    };
+  };
+
+  test('JSON: the rows are written as 4.x wrote them, counted, and the connection released', async () => {
+    const file = tmpFile('rows.json');
+    const atEnd = readAtEnd(file, 'utf8');
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ command: 'SELECT * FROM users', fileExport: file }, [{ recordsets: [rows] }], { end: atEnd.end });
+    assert.equal(await settled, 'resolved');
+    assert.equal(atEnd.seen.content, '[\n{"id":1,"name":"ana"}\n,\n{"id":2,"name":"luis"}\n]\n');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_FIRSTROW_NAME, 'ana');
+    await until(() => created[0].closes === 1);
+  });
+
+  test('JSON: without rows, an empty list', async () => {
+    const file = tmpFile('empty.json');
+    const { process: proc, settled } = run({ command: 'SELECT * FROM users', fileExport: file }, [
+      { recordsets: [[]] }
+    ]);
+    assert.equal(await settled, 'resolved');
+    assert.equal(fs.readFileSync(file, 'utf8'), '[\n\n]\n');
+    assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), []);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, '0');
+  });
+
+  test('CSV: the rows are written with their header and the options of the plan', async () => {
+    const file = tmpFile('rows.csv');
+    const atEnd = readAtEnd(file, 'utf8');
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT * FROM users', csvFileExport: file, csvOptions: { delimiter: ';' } },
+      [{ recordsets: [rows] }],
+      { end: atEnd.end }
+    );
+    assert.equal(await settled, 'resolved');
+    assert.equal(atEnd.seen.content, 'id;name\n1;ana\n2;luis');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    await until(() => created[0].closes === 1);
+  });
+
+  test('XLSX: the workbook is complete when the process ends', async () => {
+    const file = tmpFile('rows.xlsx');
+    const atEnd = readAtEnd(file);
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT * FROM users', xlsxFileExport: file, xlsxSheetName: 'Users', xlsxAuthorName: 'Ana' },
+      [{ recordsets: [rows] }],
+      { end: atEnd.end }
+    );
+    assert.equal(await settled, 'resolved');
+    const workbook = new Excel.Workbook();
+    await workbook.xlsx.load(atEnd.seen.content as unknown as ArrayBuffer);
+    const sheet = workbook.getWorksheet('Users');
+    assert.deepEqual((sheet?.getRow(1).values as unknown[]).slice(1), ['id', 'name']);
+    assert.deepEqual((sheet?.getRow(3).values as unknown[]).slice(1), [2, 'luis']);
+    assert.equal(workbook.creator, 'Ana');
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    await until(() => created[0].closes === 1);
+  });
+
+  test('a query that fails in the middle of an export fails the process once', async () => {
+    const file = tmpFile('broken.json');
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run({ command: 'SELECT * FROM users', fileExport: file }, [
+      { recordsets: [rows], error: new Error('Connection lost') }
+    ]);
+    assert.equal(await settled, 'rejected');
+    await sleep(30);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /Connection lost/);
+    assert.equal(created[0].closes, 1);
+  });
+});
+
+describe('ssh tunnel', () => {
+  test('the connection goes through the tunnel, which is closed at the end', async () => {
+    // The "database": a TCP server that answers "pong" to "ping".
+    const db = net.createServer(socket => socket.on('data', () => socket.write('pong'))).listen(0, '127.0.0.1');
+    await EventEmitter.once(db, 'listening');
+    cleanups.push(() => new Promise(resolve => db.close(resolve)));
+    const dbPort = (db.address() as net.AddressInfo).port;
+
+    // An SSH server that accepts the key of the test and forwards to where it is asked.
+    const clientKey = sshUtils.generateKeyPairSync('ed25519');
+    const keyFile = tmpFile('id_ed25519');
+    fs.writeFileSync(keyFile, clientKey.private, { mode: 0o600 });
+    const allowed = sshUtils.parseKey(clientKey.public) as ReturnType<typeof sshUtils.parseKey> & {
+      getPublicSSH(): Buffer;
+    };
+    const forwards: { destIP: string; destPort: number }[] = [];
+    let sessionsClosed = 0;
+    const ssh = new SshServer({ hostKeys: [sshUtils.generateKeyPairSync('ed25519').private] }, client => {
+      client.on('authentication', ctx => {
+        if (ctx.method === 'publickey' && ctx.username === 'runner' && ctx.key.data.equals(allowed.getPublicSSH())) {
+          return ctx.accept();
+        }
+        ctx.reject(['publickey']);
+      });
+      client.on('ready', () => {
+        client.on('tcpip', (accept, reject, info) => {
+          forwards.push(info);
+          const upstream = net.connect(info.destPort, info.destIP, () => {
+            const channel = accept();
+            channel.pipe(upstream).pipe(channel);
+          });
+          upstream.on('error', () => reject());
+        });
+      });
+      client.on('error', () => {});
+      client.on('close', () => sessionsClosed++);
+    }).listen(0, '127.0.0.1');
+    await EventEmitter.once(ssh, 'listening');
+    cleanups.push(() => new Promise(resolve => ssh.close(() => resolve(undefined))));
+    const sshPort = (ssh.address() as net.AddressInfo).port;
+    const srcPort = await freePort();
+
+    const { state, settled, created } = run(
+      { command: 'SELECT 1 AS one' },
+      [{ viaTcp: true, recordsets: [[{ one: 1 }]] }],
+      {},
+      {
+        config: {
+          server: '127.0.0.1',
+          port: dbPort,
+          ssh: {
+            host: '127.0.0.1',
+            port: String(sshPort),
+            username: 'runner',
+            privateKey: keyFile,
+            srcPort: String(srcPort)
+          }
+        }
+      }
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+    // mssql connected to the local end of the tunnel, which forwarded to the server:
+    assert.equal(created[0].config.server, '127.0.0.1');
+    assert.equal(created[0].config.port, srcPort);
+    assert.deepEqual(
+      forwards.map(f => [f.destIP, f.destPort]),
+      [['127.0.0.1', dbPort]]
+    );
+    // When the pool is closed, the tunnel is too: its port is free and the SSH session ends.
+    await until(() => sessionsClosed === 1);
+    const again = net.createServer().listen(srcPort, '127.0.0.1');
+    await EventEmitter.once(again, 'listening');
+    await new Promise(resolve => again.close(resolve));
+  });
+
+  test('a private key that cannot be read fails the process before it connects', async () => {
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT 1' },
+      [{ recordsets: [] }],
+      {},
+      {
+        config: { ssh: { host: '127.0.0.1', username: 'runner', privateKey: '/not/there/id_rsa' } }
+      }
+    );
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /ENOENT.*\/not\/there\/id_rsa/);
+    assert.equal(created.length, 0);
+  });
+
+  test('an SSH server that cannot be reached fails the process', async () => {
+    const port = await freePort();
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT 1' },
+      [{ recordsets: [] }],
+      {},
+      {
+        config: { ssh: { host: '127.0.0.1', port: String(port), username: 'runner', password: 'x' } }
+      }
+    );
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /ECONNREFUSED/);
+    assert.equal(created.length, 0);
+  });
+});

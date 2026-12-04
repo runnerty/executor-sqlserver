@@ -22,13 +22,16 @@
           "type": "string"
         },
         "port": {
-          "type": "string"
+          "type": ["string", "number"]
         },
         "domain": {
           "type": "string"
         },
         "database": {
           "type": "string"
+        },
+        "connectionTimeout": {
+          "type": "number"
         },
         "connectTimeout": {
           "type": "number"
@@ -37,28 +40,33 @@
           "type": "number"
         },
         "ssh": {
-          "host": {
-            "type": "string"
-          },
-          "port": {
-            "type": "string"
-          },
-          "srcHost": {
-            "type": "string"
-          },
-          "srcPort": {
-            "type": "string"
-          },
-          "username": {
-            "type": "string"
-          },
-          "password": {
-            "type": "string"
-          },
-          "privateKey": {
-            "type": "string"
-          },
-          "passphrase": { "type": "string" }
+          "type": "object",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "port": {
+              "type": ["string", "number"]
+            },
+            "srcHost": {
+              "type": "string"
+            },
+            "srcPort": {
+              "type": ["string", "number"]
+            },
+            "username": {
+              "type": "string"
+            },
+            "password": {
+              "type": "string"
+            },
+            "privateKey": {
+              "type": "string"
+            },
+            "passphrase": {
+              "type": "string"
+            }
+          }
         },
         "pool": {
           "type": "object",

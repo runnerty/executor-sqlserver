@@ -1,10 +1,12 @@
 node_modules
-.all-contributorsrc
+dist
+build
 .eslintignore
 .gitignore
 .prettierignore
+.npmignore
 LICENSE
-*.sql
 *.png
 *.txt
 TODO
+.DS_Store
