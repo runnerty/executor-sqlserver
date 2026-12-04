@@ -735,6 +735,16 @@ describe('exports to a file', () => {
   });
 });
 
+// ssh2 gives, a few times in a thousand, an ed25519 key that it cannot parse itself: one that it can.
+const sshKeyPair = (): { private: string; public: string } => {
+  for (;;) {
+    const pair = sshUtils.generateKeyPairSync('ed25519');
+    if (!(sshUtils.parseKey(pair.private) instanceof Error) && !(sshUtils.parseKey(pair.public) instanceof Error)) {
+      return pair;
+    }
+  }
+};
+
 describe('ssh tunnel', () => {
   test('the connection goes through the tunnel, which is closed at the end', async () => {
     // The "database": a TCP server that answers "pong" to "ping".
@@ -744,7 +754,7 @@ describe('ssh tunnel', () => {
     const dbPort = (db.address() as net.AddressInfo).port;
 
     // An SSH server that accepts the key of the test and forwards to where it is asked.
-    const clientKey = sshUtils.generateKeyPairSync('ed25519');
+    const clientKey = sshKeyPair();
     const keyFile = tmpFile('id_ed25519');
     fs.writeFileSync(keyFile, clientKey.private, { mode: 0o600 });
     const allowed = sshUtils.parseKey(clientKey.public) as ReturnType<typeof sshUtils.parseKey> & {
@@ -752,7 +762,7 @@ describe('ssh tunnel', () => {
     };
     const forwards: { destIP: string; destPort: number }[] = [];
     let sessionsClosed = 0;
-    const ssh = new SshServer({ hostKeys: [sshUtils.generateKeyPairSync('ed25519').private] }, client => {
+    const ssh = new SshServer({ hostKeys: [sshKeyPair().private] }, client => {
       client.on('authentication', ctx => {
         if (ctx.method === 'publickey' && ctx.username === 'runner' && ctx.key.data.equals(allowed.getPublicSSH())) {
           return ctx.accept();
