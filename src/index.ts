@@ -110,12 +110,12 @@ const jsonArrayStream = (): Transform => {
 
 class sqlServerExecutor extends Executor<SqlServerParams> {
   /** The execution that is running (or the last one). */
-  attempt: Attempt = newAttempt();
+  attemptState: Attempt = newAttempt();
 
   override async exec(params: SqlServerParams): Promise<void> {
     // Every execution has its own state: a retry starts as the first attempt did.
     const attempt = newAttempt();
-    this.attempt = attempt;
+    this.attemptState = attempt;
 
     try {
       const exported = await this.run(params, attempt);
@@ -247,7 +247,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   }
 
   // Query to DATA_OUTPUT:
-  async executeQuery(request: sql.Request, query: string, attempt = this.attempt): Promise<void> {
+  async executeQuery(request: sql.Request, query: string, attempt = this.attemptState): Promise<void> {
     request.stream = false;
     const results = await request.query(query);
     const recordsets = (results.recordsets || []) as sql.IRecordSet<any>[];
@@ -334,7 +334,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   }
 
   // CSV to BULK INSERT:
-  async csvToBulkInsert(request: sql.Request, params: SqlServerParams, attempt = this.attempt): Promise<void> {
+  async csvToBulkInsert(request: sql.Request, params: SqlServerParams, attempt = this.attemptState): Promise<void> {
     request.stream = false;
 
     const query = await this.prepareQuery({
@@ -370,7 +370,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
 
   /** Stops the query of the attempt that is running, and releases its connection, before it is ended. */
   override kill(params: SqlServerParams, reason?: unknown, options?: EndOptions): void | Promise<void> {
-    const attempt = this.attempt;
+    const attempt = this.attemptState;
     if (!attempt.ended) {
       // (what the query does after this does not end the process again)
       attempt.ended = true;
@@ -385,7 +385,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   }
 
   /** Ends the attempt with an error, once: the next errors of the same attempt are not its end. */
-  error(err: unknown, attempt = this.attempt): void {
+  error(err: unknown, attempt = this.attemptState): void {
     if (attempt.ended) return;
     attempt.ended = true;
     this._release(attempt);
@@ -395,7 +395,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     this.end(attempt.endOptions);
   }
 
-  _end(attempt = this.attempt): void {
+  _end(attempt = this.attemptState): void {
     if (attempt.ended) return;
     attempt.ended = true;
     this._release(attempt);
@@ -448,7 +448,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     rowCounter: number | number[] | undefined,
     rowsAffected: number | number[] | undefined,
     results?: any[],
-    attempt = this.attempt
+    attempt = this.attemptState
   ): void {
     const endOptions = attempt.endOptions;
     //STANDARD OUPUT:
