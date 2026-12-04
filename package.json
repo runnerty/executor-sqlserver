@@ -30,7 +30,7 @@
   },
   "homepage": "https://github.com/runnerty/executor-sqlserver#readme",
   "dependencies": {
-    "@runnerty/module-core": "file:../module-core",
+    "@runnerty/module-core": "~4.0.0-alpha.0",
     "@types/mssql": "~12.3.2",
     "exceljs": "~4.4.0",
     "fast-csv": "~5.0.8",
