@@ -866,8 +866,11 @@ describe('ssh tunnel', () => {
     return (db.address() as net.AddressInfo).port;
   };
 
-  /** An SSH server that accepts the key of the test and forwards to where it is asked. */
-  const sshServer = async () => {
+  /**
+   * An SSH server that accepts the key of the test and forwards to where it is asked (`refuse`: it refuses every
+   * forward, as when the database cannot be reached from it, or forwarding is not allowed).
+   */
+  const sshServer = async ({ refuse = false } = {}) => {
     const clientKey = sshKeyPair();
     const keyFile = tmpFile(`id_ed25519_${tmpFiles.length}`);
     fs.writeFileSync(keyFile, clientKey.private, { mode: 0o600 });
@@ -882,10 +885,13 @@ describe('ssh tunnel', () => {
       fingerprint: `SHA256:${createHash('sha256').update(publicSSH(hostKey.public)).digest('base64').replace(/=+$/, '')}`,
       forwards: [] as { destIP: string; destPort: number }[],
       sessions: 0,
-      sessionsClosed: 0
+      sessionsClosed: 0,
+      /** The sockets of its sessions (to break them). */
+      sockets: [] as net.Socket[]
     };
     const ssh = new SshServer({ hostKeys: [hostKey.private] }, client => {
       state.sessions++;
+      state.sockets.push((client as unknown as { _sock: net.Socket })._sock);
       client.on('authentication', ctx => {
         if (ctx.method === 'publickey' && ctx.username === 'runner' && ctx.key.data.equals(allowed)) {
           return ctx.accept();
@@ -895,6 +901,7 @@ describe('ssh tunnel', () => {
       client.on('ready', () => {
         client.on('tcpip', (accept, reject, info) => {
           state.forwards.push(info);
+          if (refuse) return reject();
           const upstream = net.connect(info.destPort, info.destIP, () => {
             const channel = accept();
             channel.pipe(upstream).pipe(channel);
@@ -1086,6 +1093,56 @@ describe('ssh tunnel', () => {
     assert.equal(created.length, 0);
     assert.deepEqual(ssh.forwards, []);
     await until(() => ssh.sessionsClosed === ssh.sessions);
+  });
+
+  // "@GV(BASTION_FP)" without a value gives "": the tunnel was opened without verifying the key, as if the param
+  // were not there.
+  test('hostFingerprint: an empty one fails the process, which does not open the tunnel', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    for (const hostFingerprint of ['', '  ', 'SHA256:', [], [''], [ssh.fingerprint, '']]) {
+      const {
+        process: proc,
+        settled,
+        created
+      } = run(
+        { command: 'SELECT 1 AS one' },
+        [{ viaTcp: true, recordsets: [[{ one: 1 }]] }],
+        {},
+        {
+          config: {
+            server: '127.0.0.1',
+            port: dbPort,
+            ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile, hostFingerprint }
+          }
+        }
+      );
+      assert.equal(await settled, 'rejected', JSON.stringify(hostFingerprint));
+      assert.match(String(proc.err_output), /ssh.hostFingerprint is empty or not valid/);
+      assert.equal(created.length, 0);
+    }
+    assert.deepEqual(ssh.forwards, []);
+    assert.equal(ssh.sessions, 0);
+  });
+
+  // (null, as a param that is not there: the key is not verified)
+  test('hostFingerprint: null is a fingerprint that is not given', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    const { settled } = run(
+      { command: 'SELECT 1 AS one' },
+      [{ viaTcp: true, recordsets: [[{ one: 1 }]] }],
+      {},
+      {
+        config: {
+          server: '127.0.0.1',
+          port: dbPort,
+          ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile, hostFingerprint: null }
+        }
+      }
+    );
+    assert.equal(await settled, 'resolved');
+    await until(() => ssh.sessionsClosed === 1);
   });
 
   test('a private key that cannot be read fails the process before it connects', async () => {

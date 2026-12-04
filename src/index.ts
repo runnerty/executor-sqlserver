@@ -51,9 +51,9 @@ interface SqlServerParams {
     passphrase?: string;
     /**
      * The SHA256 fingerprint of the host key of the SSH server, as OpenSSH prints it ("SHA256:..."), or a list
-     * of them. Without it the key of the server is not verified.
+     * of them. Without it (undefined or null) the key of the server is not verified.
      */
-    hostFingerprint?: string | string[];
+    hostFingerprint?: string | string[] | null;
     /** The local address and port where the tunnel listens (127.0.0.1, and a free port, by default). */
     srcHost?: string;
     srcPort?: string | number;
@@ -287,8 +287,16 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     const srcHost = ssh.srcHost || '127.0.0.1';
     const srcPort = Number(ssh.srcPort) || 0;
 
-    // The host key of the SSH server is verified when the config says which one it is.
-    const fingerprints = ssh.hostFingerprint ? [ssh.hostFingerprint].flat().map(normalFingerprint) : undefined;
+    // The host key of the SSH server is verified when the config has the param, whatever its value: an empty one
+    // ("@GV(BASTION_FP)" without a value) does not turn the verification off, as if the param were not there.
+    let fingerprints: string[] | undefined;
+    if (ssh.hostFingerprint !== undefined && ssh.hostFingerprint !== null) {
+      const given = [ssh.hostFingerprint].flat();
+      fingerprints = given.map(one => normalFingerprint(typeof one === 'string' ? one : ''));
+      if (!given.length || fingerprints.includes(normalFingerprint(''))) {
+        throw new Error(`ssh.hostFingerprint is empty or not valid: ${JSON.stringify(ssh.hostFingerprint)}`);
+      }
+    }
     let refused: string | undefined;
     const hostVerifier = (hostKey: Buffer): boolean => {
       const fingerprint = fingerprintOf(hostKey);
