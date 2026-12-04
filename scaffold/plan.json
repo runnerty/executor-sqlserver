@@ -46,14 +46,32 @@
           }
         },
         {
-          "id": "EXPORT_TO_FILES",
-          "name": "Sample exports data to files",
+          "id": "EXPORT_TO_XLSX",
+          "name": "Sample export of data to an XLSX file",
           "depends_process": ["SIMPLE_QUERY_FROM_FILE"],
           "exec": {
             "id": "sqlserver_default",
             "command": "select s.name as schema_name, s.schema_id, u.name as schema_owner from sys.schemas s inner join sys.sysusers u on u.uid = s.principal_id;",
-            "xlsxFileExport": "./my_excel.xlsx",
-            "csvFileExport": "./my_csv.csv",
+            "xlsxFileExport": "./my_excel.xlsx"
+          }
+        },
+        {
+          "id": "EXPORT_TO_CSV",
+          "name": "Sample export of data to a CSV file",
+          "depends_process": ["EXPORT_TO_XLSX"],
+          "exec": {
+            "id": "sqlserver_default",
+            "command": "select s.name as schema_name, s.schema_id, u.name as schema_owner from sys.schemas s inner join sys.sysusers u on u.uid = s.principal_id;",
+            "csvFileExport": "./my_csv.csv"
+          }
+        },
+        {
+          "id": "EXPORT_TO_JSON",
+          "name": "Sample export of data to a JSON file",
+          "depends_process": ["EXPORT_TO_CSV"],
+          "exec": {
+            "id": "sqlserver_default",
+            "command": "select s.name as schema_name, s.schema_id, u.name as schema_owner from sys.schemas s inner join sys.sysusers u on u.uid = s.principal_id;",
             "fileExport": "./my_json.json"
           }
         }

@@ -222,9 +222,6 @@
             }
           }
         },
-        "debug": {
-          "type": "boolean"
-        },
         "csvOptions": {
           "type": "object",
           "properties": {
@@ -280,6 +277,9 @@
             "args": {
               "type": "object"
             },
+            "inputs": {
+              "type": "object"
+            },
             "csvFileExport": {
               "type": "string"
             },
@@ -294,6 +294,44 @@
             },
             "fileExport": {
               "type": "string"
+            },
+            "csvOptions": {
+              "type": "object",
+              "properties": {
+                "objectMode": {
+                  "type": "boolean"
+                },
+                "headers": {
+                  "type": ["boolean", "array"]
+                },
+                "alwaysWriteHeaders": {
+                  "type": "boolean"
+                },
+                "delimiter": {
+                  "type": "string"
+                },
+                "rowDelimiter": {
+                  "type": "string"
+                },
+                "quote": {
+                  "type": "string"
+                },
+                "quoteColumns": {
+                  "type": ["boolean", "string"]
+                },
+                "quoteHeaders": {
+                  "type": ["boolean", "string"]
+                },
+                "escape": {
+                  "type": "string"
+                },
+                "includeEndRowDelimiter": {
+                  "type": "boolean"
+                },
+                "writeBOM": {
+                  "type": "boolean"
+                }
+              }
             }
           }
         },
@@ -308,6 +346,9 @@
               "type": "string"
             },
             "args": {
+              "type": "object"
+            },
+            "inputs": {
               "type": "object"
             },
             "csvFileExport": {

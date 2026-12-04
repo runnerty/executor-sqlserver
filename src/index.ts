@@ -22,6 +22,8 @@ interface SqlServerParams {
   command_file?: string;
   /** Values that the query can read, besides the ones of the process. */
   args?: Record<string, unknown>;
+  /** The parameters of the query, by their name (`@name` in it): they are sent apart from its text. */
+  inputs?: Record<string, unknown>;
 
   // The connection:
   user?: string;
@@ -244,6 +246,14 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     const request = pool.request();
     attempt.request = request;
     request.stream = true;
+
+    // The parameters of the query. They are not part of its text: the server receives them apart, whatever they
+    // contain. (A list or an object, which is not a value of SQL Server, is sent as its JSON text.)
+    if (params.inputs && !params.localInFile) {
+      for (const [name, value] of Object.entries(params.inputs)) {
+        request.input(name, value !== null && typeof value === 'object' ? JSON.stringify(value) : value);
+      }
+    }
 
     if (params.localInFile) {
       await this.csvToBulkInsert(request, params, attempt);

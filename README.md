@@ -69,29 +69,29 @@ Add in [config.json]:
 
 #### Configuration params:
 
-| Parameter              | Description                                                                                                                                                                                                                  |
-| :--------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| user                   | The sqlserver user to authenticate as.                                                                                                                                                                                       |
-| password               | The password of that sqlserver user.                                                                                                                                                                                         |
-| database               | Name of the database to use for this connection. (Optional)                                                                                                                                                                  |
-| server                 | The hostname of the database you are connecting to.                                                                                                                                                                          |
-| port                   | The port number to connect to. (Default: 1433)                                                                                                                                                                               |
-| domain                 | Once you set domain, driver will connect to SQL Server using domain login.                                                                                                                                                   |
-| connectionTimeout      | Connection timeout in ms (default: 15000).                                                                                                                                                                                   |
-| requestTimeout         | Request timeout in ms (default: 15000).                                                                                                                                                                                      |
-| pool.max               | The maximum number of connections there can be in the pool (default: 10).                                                                                                                                                    |
-| pool.min               | The minimum of connections there can be in the pool (default: 0).                                                                                                                                                            |
-| pool.idleTimeoutMillis | The Number of milliseconds before closing an unused connection (default: 60000).                                                                                                                                             |
-| ssh.host               | Hostname or IP address of the ssh server. With `ssh`, the connection to the database goes through an SSH tunnel to this server.                                                                                              |
-| ssh.port               | Port number of the ssh server. (Default: 22)                                                                                                                                                                                 |
-| ssh.username           | Username for authentication on the ssh server.                                                                                                                                                                               |
-| ssh.password           | Password for password-based user authentication on the ssh server.                                                                                                                                                           |
-| ssh.privateKey         | Path of the file of a private key for either key-based or hostbased user authentication (OpenSSH format).                                                                                                                    |
-| ssh.passphrase         | For an encrypted private key, this is the passphrase used to decrypt it.                                                                                                                                                     |
-| ssh.hostFingerprint    | The SHA256 fingerprint of the host key of the ssh server, as OpenSSH prints it (`SHA256:...`), or a list of them. The tunnel is only opened to a server with that key. **Without it the key of the server is not verified.** |
-| ssh.srcHost            | Local address where the tunnel listens. (Default: 127.0.0.1)                                                                                                                                                                 |
-| ssh.srcPort            | Local port where the tunnel listens. (Default: a free port, a different one for each process)                                                                                                                                |
-| options                | get more information about the options in the module documentation [node-mssql](https://tediousjs.github.io/tedious/api-connection.html)                                                                                     |
+| Parameter              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| :--------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| user                   | The sqlserver user to authenticate as.                                                                                                                                                                                                                                                                                                                                                                                                      |
+| password               | The password of that sqlserver user.                                                                                                                                                                                                                                                                                                                                                                                                        |
+| database               | Name of the database to use for this connection. (Optional)                                                                                                                                                                                                                                                                                                                                                                                 |
+| server                 | The hostname of the database you are connecting to.                                                                                                                                                                                                                                                                                                                                                                                         |
+| port                   | The port number to connect to. (Default: 1433)                                                                                                                                                                                                                                                                                                                                                                                              |
+| domain                 | Once you set domain, driver will connect to SQL Server using domain login.                                                                                                                                                                                                                                                                                                                                                                  |
+| connectionTimeout      | Connection timeout in ms (default: 15000). `connectTimeout` is read too.                                                                                                                                                                                                                                                                                                                                                                    |
+| requestTimeout         | Milliseconds that a query can last (default: 15000). `0`: no limit.                                                                                                                                                                                                                                                                                                                                                                         |
+| pool.max               | The maximum number of connections there can be in the pool (default: 10).                                                                                                                                                                                                                                                                                                                                                                   |
+| pool.min               | The minimum of connections there can be in the pool (default: 0).                                                                                                                                                                                                                                                                                                                                                                           |
+| pool.idleTimeoutMillis | The Number of milliseconds before closing an unused connection (default: 60000).                                                                                                                                                                                                                                                                                                                                                            |
+| ssh.host               | Hostname or IP address of the ssh server. With `ssh`, the connection to the database goes through an SSH tunnel to this server.                                                                                                                                                                                                                                                                                                             |
+| ssh.port               | Port number of the ssh server. (Default: 22)                                                                                                                                                                                                                                                                                                                                                                                                |
+| ssh.username           | Username for authentication on the ssh server.                                                                                                                                                                                                                                                                                                                                                                                              |
+| ssh.password           | Password for password-based user authentication on the ssh server.                                                                                                                                                                                                                                                                                                                                                                          |
+| ssh.privateKey         | Path of the file of a private key for either key-based or hostbased user authentication (OpenSSH format).                                                                                                                                                                                                                                                                                                                                   |
+| ssh.passphrase         | For an encrypted private key, this is the passphrase used to decrypt it.                                                                                                                                                                                                                                                                                                                                                                    |
+| ssh.hostFingerprint    | The SHA256 fingerprint of the host key of the ssh server, as OpenSSH prints it (`SHA256:...`), or a list of them. The tunnel is only opened to a server with that key. **Without it the key of the server is not verified.**                                                                                                                                                                                                                |
+| ssh.srcHost            | Local address where the tunnel listens. (Default: 127.0.0.1)                                                                                                                                                                                                                                                                                                                                                                                |
+| ssh.srcPort            | Local port where the tunnel listens. (Default: a free port, a different one for each process)                                                                                                                                                                                                                                                                                                                                               |
+| options                | The options of the driver ([tedious](https://tediousjs.github.io/tedious/api-connection.html)). The executor sets `encrypt: false`, `enableArithAbort: true` and `appName: "Runnerty"` unless they are given here. **With `encrypt: false` the queries and their results travel without encryption**: set `"encrypt": true` (and `"trustServerCertificate": true` for a certificate that is not signed by a known authority) to encrypt it. |
 
 #### SSH tunnel:
 
@@ -135,10 +135,68 @@ Add in [plan.json]:
 }
 ```
 
+#### Plan params:
+
+| Parameter                                 | Description                                                                                                                    |
+| :---------------------------------------- | :----------------------------------------------------------------------------------------------------------------------------- |
+| command                                   | The query (a batch: it can have several statements).                                                                           |
+| command_file                              | The path of a file with the query, instead of `command`.                                                                       |
+| inputs                                    | The parameters of the query, by their name: the values of its `@name`. See [Values in a query](#values-in-a-query). (Optional) |
+| args                                      | Values that the expressions of the query can read with `@GV`. See [Values in a query](#values-in-a-query). (Optional)          |
+| xlsxFileExport, csvFileExport, fileExport | The file where the rows are written. See [Generation of files](#generation-of-files). (Optional)                               |
+| localInFile, tableName                    | A CSV file to load into a table, instead of a query. See [Loading files](#loading-files).                                      |
+
+### Values in a query:
+
+A query can receive values in two ways. They are not equally safe when the value comes from outside the plan: a row or an output of another process, an item of an iteration, a value given when the chain is started (`--custom_values`, the API).
+
+#### `inputs`: the parameters of the query
+
+The query names its parameters (`@name`) and `inputs` gives their values. They are not part of the text of the query: the server receives them apart, as values, whatever they contain. **This is the way to give a query a value that comes from outside the plan.**
+
+```json
+{
+  "id": "sqlserver_default",
+  "command": "SELECT * FROM users WHERE name = @name AND id > @id",
+  "inputs": { "name": "@GV(PROCESS_EXEC_DB_FIRSTROW_NAME)", "id": 100 }
+}
+```
+
+- The type of a parameter is the one of its value: a text is an `nvarchar`, an integer an `int` (a `bigint` if it does not fit), another number a `float`, `true`/`false` a `bit`, and `null` a `NULL`. A list or an object is sent as its JSON text.
+- A parameter is a value: it cannot be the name of a table or of a column, nor a list for an `IN (...)`.
+- The name of a parameter has letters, numbers and `_`. Do not give it the name of a function of the interpreter followed by a parenthesis (`@NUMBER(`), which would be read as that function.
+- `inputs` are not used by a load (`localInFile`).
+
+#### `@GV`, `@GVQ` and `args`: text replaced in the query
+
+The expressions of the interpreter are replaced in the text of the query, once, before it is sent: `@GV(NAME)` writes the value as it is and `@GVQ(NAME)` writes it between single quotes. `args` are more values for these expressions, besides the ones of the process, for a `command` and for a `command_file`:
+
+```json
+{
+  "id": "sqlserver_default",
+  "command_file": "./sql/report.sql",
+  "args": { "YEAR": "@GETDATE('YYYY')", "TABLE": "dbo.sales" }
+}
+```
+
+```sql
+SELECT * FROM @GV(TABLE) WHERE year = @GV(YEAR)
+```
+
+- A value between single quotes is not replaced (`'@GV(NAME)'` stays as it is): write `@GVQ(NAME)`.
+- The params of a process are interpreted before its `args` are known: an expression of an inline `command` that fails without a value (`@NUMBER(@GV(ID))`) needs a `command_file`.
+- What comes from outside the plan is data: the expressions that it contains are not evaluated (`@ENV(SECRET)` inside a row reaches the query as that text).
+- **Neither `@GV` nor `@GVQ` escape the value.** `@GVQ` only puts the quotes: a value with a quote in it ends the text and the rest is read as SQL (`o'brien' OR '1'='1`). Use them for what the plan itself decides (a date, the name of a table, a number that it computes), and `inputs` for the rest.
+- The interpreter has no function that escapes a text for SQL Server: `@GVESCAPE` and `@ESCAPE` put a backslash before a quote, which SQL Server does not read as an escape (it doubles the quote). There is no safe way to write a value from outside in the text of the query.
+
 ### Generation of files:
 
 The saved can be indicated in the file of the results obtained from a query in csv, xlsx and json format. These files will be generated with streams.
 You only have to indicate the corresponding property in the parameters:
+
+- A process writes one file: with more than one of these properties, `fileExport` is the one that is used, then `xlsxFileExport`, then `csvFileExport`.
+- The folder of the file must exist: if not, the process fails before it connects.
+- The process ends when the file is complete.
 
 #### XLSX
 
@@ -210,7 +268,7 @@ Sample:
 
 ### Loading files:
 
-For file upload you must indicate the path of the csv file to be loaded in the `localInFile` parameter and the name of the table to load the data into in the `tableName` parameter. For example:
+For file upload you must indicate the path of the csv file to be loaded in the `localInFile` parameter and the name of the table to load the data into in the `tableName` parameter. The file is read with `csvOptions` (it has a header by default), and its columns go to the columns of the table in their order, not by their name. A value `NULL` (in any case) is loaded as `NULL`. `tableName` is written in a query as it is: do not take it from outside the plan. For example:
 
 ```json
 {
@@ -224,18 +282,21 @@ For file upload you must indicate the path of the csv file to be loaded in the `
 
 #### Standard
 
-- `PROCESS_EXEC_MSG_OUTPUT`: sqlserver output message.
 - `PROCESS_EXEC_ERR_OUTPUT`: Error output message.
+- `PROCESS_EXEC_COMMAND_EXECUTED`: The query that was run, with its expressions replaced (`BULK INSERT` for a load).
 
 #### Query output
 
-- `PROCESS_EXEC_DATA_OUTPUT`: sqlserver query output data.
+- `PROCESS_EXEC_DATA_OUTPUT`: sqlserver query output data: the rows of the first query, as JSON.
+- `PROCESS_EXEC_DATA_OUTPUT_1`, `PROCESS_EXEC_DATA_OUTPUT_2`...: the rows of the second query, of the third one...
 - `PROCESS_EXEC_DB_COUNTROWS`: sqlserver query count rows.
 - `PROCESS_EXEC_DB_FIRSTROW`: sqlserver query first row data.
-- `PROCESS_EXEC_DB_FIRSTROW_[FILED_NAME]`: sqlserver first row field data.
+- `PROCESS_EXEC_DB_FIRSTROW_[FIELD_NAME]`: sqlserver first row field data.
 
 If the process executes more than one query, it will be able to access its first row indicating its number in order, starting at zero. The first query corresponds to `PROCESS_EXEC_DB_FIRSTROW`, the next to `PROCESS_EXEC_DB_FIRSTROW_1` and so on.
 The same is true for the rest of the values.
+
+With an export to a file, the rows are not the data of the process (`PROCESS_EXEC_DATA_OUTPUT` is empty): `PROCESS_EXEC_DB_COUNTROWS` and `PROCESS_EXEC_DB_FIRSTROW` are the ones of the file.
 
 #### Operation output
 

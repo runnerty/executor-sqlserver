@@ -43,6 +43,8 @@ const cancelError = (): Error => Object.assign(new Error('Canceled.'), { code: '
 class FakeRequest extends EventEmitter {
   stream: boolean | null = null;
   query$?: string;
+  /** The parameters that the query was given. */
+  inputs: Record<string, unknown> = {};
   table?: sql.Table;
   /** For a query that hangs: what makes it answer (rows or an error). */
   answer?: (outcome: { recordsets?: Record<string, unknown>[][]; error?: Error }) => void;
@@ -53,6 +55,11 @@ class FakeRequest extends EventEmitter {
     private readonly script: Script
   ) {
     super();
+  }
+
+  input(name: string, value: unknown): this {
+    this.inputs[name] = value;
+    return this;
   }
 
   query(command: string): Promise<unknown> {
@@ -422,6 +429,67 @@ describe('the query is interpreted once', () => {
     );
     assert.equal(await settled, 'resolved');
     assert.deepEqual(created[0].queries, ['SELECT TOP(0) * FROM dbo.[users @GV(WHO)]']);
+  });
+});
+
+// `inputs`: the parameters of the query (@name in it). mssql sends them to the server apart from the text of
+// the query: the way to give a query what comes from outside the plan.
+describe('inputs of the query', () => {
+  const data = (values: Record<string, unknown>) => ({
+    values: () => ({ WHO: 'ana', ...values, [LITERAL_VALUES]: Object.keys(values) })
+  });
+
+  test('they are given to mssql as parameters, and the query is not changed', async () => {
+    const query = 'SELECT * FROM users WHERE name = @name AND id = @id AND active = @active AND tags = @tags';
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: query, inputs: { name: '@GV(ROW_NAME)', id: 7, active: true, tags: ['a', 'b'] } },
+      [{ recordsets: [[{ one: 1 }]] }],
+      data({ ROW_NAME: "o'brien' OR 1=1 -- @GV(WHO)" })
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, [query]);
+    assert.equal(proc.command_executed, query);
+    // (a list or an object is sent as its JSON text)
+    assert.deepEqual(created[0].requests[0].inputs, {
+      name: "o'brien' OR 1=1 -- @GV(WHO)",
+      id: 7,
+      active: true,
+      tags: '["a","b"]'
+    });
+  });
+
+  test('an export has them too', async () => {
+    const file = tmpFile('inputs.csv');
+    const { settled, created } = run(
+      { command: 'SELECT * FROM users WHERE id > @id', inputs: { id: 7 }, csvFileExport: file },
+      [{ recordsets: [[{ id: 8 }]] }]
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].requests[0].inputs, { id: 7 });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'id\n8');
+  });
+
+  // (with the request of mssql, which checks the names)
+  test('a name that is not one of a parameter fails the process', async () => {
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ command: 'SELECT 1', inputs: { 'id; DROP TABLE users': 7 } }, [{ recordsets: [] }]);
+    await until(() => created.length === 1);
+    const pool = created[0];
+    pool.request = () => {
+      const request = new sql.Request();
+      pool.requests.push(request as unknown as FakeRequest);
+      return request as unknown as FakeRequest;
+    };
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /Invalid parameter name/);
+    assert.deepEqual(pool.queries, []);
   });
 });
 
