@@ -8,7 +8,7 @@ import fs = require('fs');
 import path = require('path');
 import { Transform } from 'stream';
 import type { Server } from 'net';
-import { Executor } from '@runnerty/module-core';
+import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
 
 const fsp = fs.promises;
@@ -133,17 +133,21 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       throw new Error('execute-sqlserver dont have command or command_file or localInFile');
     }
 
+    // The query as it is written: the text of its file, or the command of the plan (or of the config).
+    let text: unknown;
     if (params.command_file) {
       // Load SQL file:
       try {
         await fsp.access(params.command_file, fs.constants.R_OK);
-        params.command = await fsp.readFile(params.command_file, 'utf8');
+        text = await fsp.readFile(params.command_file, 'utf8');
       } catch (err) {
         throw new Error(`Load SQLFile: ${err}`, { cause: err });
       }
+    } else if (params.command) {
+      text = await this.written('command');
     }
 
-    const query = await this.prepareQuery(params);
+    const query = await this.prepareQuery(text, params.args);
     attempt.endOptions.command_executed = query;
 
     params.csvOptions = params.csvOptions ?? {};
@@ -337,12 +341,8 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   async csvToBulkInsert(request: sql.Request, params: SqlServerParams, attempt = this.attemptState): Promise<void> {
     request.stream = false;
 
-    const query = await this.prepareQuery({
-      command: `SELECT TOP(0) * FROM @GV('TABLE_NAME')`,
-      args: { TABLE_NAME: params.tableName }
-    });
-
-    const table = (await request.query(query)).recordset.toTable(params.tableName);
+    // (the name of the table is already interpreted, with the other params: it is used as it is)
+    const table = (await request.query(`SELECT TOP(0) * FROM ${params.tableName}`)).recordset.toTable(params.tableName);
 
     await new Promise<void>((resolve, reject) => {
       csv
@@ -420,15 +420,30 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     tunnel?.close();
   }
 
-  async prepareQuery(values: SqlServerParams): Promise<string> {
-    const options = {
-      useExtraValue: values.args || false,
+  /**
+   * The query, interpreted once. `text` is the query as it is written (in the plan, in the config of the executor
+   * or in its file), not the `command` that exec receives: that one is already interpreted, and interpreting it
+   * again would evaluate what the first time left in it as data (a row of another process that says
+   * "@ENV(SECRET)").
+   */
+  async prepareQuery(text: unknown, args?: Record<string, unknown>): Promise<string> {
+    // The args were interpreted with the other params of the process: what they have now are values, not
+    // expressions. The query reads them as data.
+    const extra: Record<string | symbol, unknown> | false =
+      args && typeof args === 'object' ? { ...args, [LITERAL_VALUES]: Object.keys(args) } : false;
+
+    return await this.paramsReplace(text, {
+      useExtraValue: extra,
       useProcessValues: true,
       useGlobalValues: true,
       altValueReplace: 'null'
-    } as const;
+    });
+  }
 
-    return await this.paramsReplace(values.command, options);
+  /** A param as it is written, not interpreted: the one of the process or, when it does not have it, of the config. */
+  async written(name: string): Promise<unknown> {
+    if (Object.hasOwn(this.process.exec, name)) return this.process.exec[name];
+    return (await this.process.loadExecutorConfig())[name];
   }
 
   generateHeader(row: Record<string, unknown>): { header: string; key: string; width: number }[] {

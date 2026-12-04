@@ -9,6 +9,7 @@ import path from 'node:path';
 import sql = require('mssql');
 import Excel = require('exceljs');
 import { Server as SshServer, utils as sshUtils } from 'ssh2';
+import { LITERAL_VALUES } from '@runnerty/module-core';
 import type { ExecutorProcess } from '@runnerty/module-core';
 import SqlServerExecutor = require('../src/index');
 
@@ -353,6 +354,73 @@ describe('queries', () => {
     assert.equal(proc.command_executed, 'BULK INSERT');
     assert.equal(proc.extra_output?.PROCESS_EXEC_DB_AFFECTEDROWS, 2);
     await until(() => created[0].closes === 1);
+  });
+});
+
+// What comes from outside the plan (a row of another process, a value given when the chain is started) is data:
+// runnerty lists its names in LITERAL_VALUES. Such a value reaches the query as it is, whatever it contains.
+describe('the query is interpreted once', () => {
+  const data = (values: Record<string, unknown>) => ({
+    values: () => ({ WHO: 'ana', ...values, [LITERAL_VALUES]: Object.keys(values) })
+  });
+  const answer = [{ recordsets: [[{ one: 1 }]] }];
+
+  test('a value that is data reaches an inline query as it is written', async () => {
+    process.env.RUNNERTY_TEST_SECRET = 's3cr3t';
+    const { settled, created } = run(
+      { command: 'SELECT * FROM users WHERE name = @GVQ(ROW_NAME) OR id = @GV(ROW_ID)' },
+      answer,
+      data({ ROW_NAME: "o'brien @ENV(RUNNERTY_TEST_SECRET)", ROW_ID: '1 /* @GV(WHO) */' })
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, [
+      "SELECT * FROM users WHERE name = 'o'brien @ENV(RUNNERTY_TEST_SECRET)' OR id = 1 /* @GV(WHO) */"
+    ]);
+  });
+
+  test('the args reach an inline query, over the values of the process', async () => {
+    const { settled, created } = run(
+      { command: 'SELECT * FROM users WHERE name = @GVQ(WHO) AND id = @GV(ID)', args: { WHO: 'luis', ID: 7 } },
+      answer
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, ["SELECT * FROM users WHERE name = 'luis' AND id = 7"]);
+  });
+
+  test('an arg that takes its value from data is data, in an inline query and in a file', async () => {
+    process.env.RUNNERTY_TEST_SECRET = 's3cr3t';
+    const file = tmpFile('args.sql');
+    fs.writeFileSync(file, 'SELECT * FROM users WHERE name = @GVQ(NAME)');
+    const args = { NAME: '@GV(ROW_NAME)' };
+    const row = data({ ROW_NAME: 'x @ENV(RUNNERTY_TEST_SECRET)' });
+
+    const inline = run({ command: 'SELECT * FROM users WHERE name = @GVQ(NAME)', args }, answer, row);
+    assert.equal(await inline.settled, 'resolved');
+    assert.deepEqual(inline.created[0].queries, ["SELECT * FROM users WHERE name = 'x @ENV(RUNNERTY_TEST_SECRET)'"]);
+
+    const fromFile = run({ command_file: file, args }, answer, row);
+    assert.equal(await fromFile.settled, 'resolved');
+    assert.deepEqual(fromFile.created[0].queries, ["SELECT * FROM users WHERE name = 'x @ENV(RUNNERTY_TEST_SECRET)'"]);
+  });
+
+  test('a query written in the config of the executor is interpreted with the values of the process', async () => {
+    const { settled, created } = run({ args: { ID: 7 } }, answer, data({ ROW_NAME: '@GV(WHO)' }), {
+      config: { command: 'SELECT @GVQ(WHO), @GVQ(ROW_NAME), @GV(ID)' }
+    });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, ["SELECT 'ana', '@GV(WHO)', 7"]);
+  });
+
+  test('the table of a load (tableName) that comes from data is used as it is', async () => {
+    const file = tmpFile('load-data.csv');
+    fs.writeFileSync(file, 'id\n1\n');
+    const { settled, created } = run(
+      { localInFile: file, tableName: '@GV(TABLE)' },
+      [{ recordsets: [[]] }],
+      data({ TABLE: 'dbo.[users @GV(WHO)]' })
+    );
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(created[0].queries, ['SELECT TOP(0) * FROM dbo.[users @GV(WHO)]']);
   });
 });
 
