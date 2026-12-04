@@ -1211,6 +1211,43 @@ describe('ssh tunnel', () => {
     await until(() => created[0].closes === 1);
   });
 
+  // Through the tunnel the driver connects to 127.0.0.1, and with `encrypt` it validated the certificate of the
+  // database against that address: a certificate of the real host failed without trustServerCertificate.
+  test('the certificate of the database is validated against its host name, not the local end of the tunnel', async () => {
+    const ssh = await sshServer();
+    const config = (server: string, options?: Record<string, unknown>) => ({
+      config: {
+        server,
+        options: { encrypt: true, ...options },
+        ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile }
+      }
+    });
+    const serverName = async (server: string, options?: Record<string, unknown>): Promise<unknown> => {
+      const { settled, created } = run({ command: 'SELECT 1' }, [{ recordsets: [] }], {}, config(server, options));
+      assert.equal(await settled, 'resolved');
+      assert.equal(created[0].config.server, '127.0.0.1');
+      return created[0].config.options?.serverName;
+    };
+    assert.equal(await serverName('db.mydomain.com'), 'db.mydomain.com');
+    // (the one of the plan is kept)
+    assert.equal(await serverName('db.mydomain.com', { serverName: 'sql.mydomain.com' }), 'sql.mydomain.com');
+    // (an IP address is not a name that TLS can send: the certificate is validated against the tunnel's)
+    assert.equal(await serverName('10.0.0.12'), undefined);
+
+    // Without a tunnel the driver connects to the server itself, and nothing is set.
+    const { settled, created } = run(
+      { command: 'SELECT 1' },
+      [{ recordsets: [] }],
+      {},
+      {
+        config: { server: 'db.mydomain.com', options: { encrypt: true } }
+      }
+    );
+    assert.equal(await settled, 'resolved');
+    assert.equal(created[0].config.options?.serverName, undefined);
+    await until(() => ssh.sessionsClosed === 3);
+  });
+
   test('a private key that cannot be read fails the process before it connects', async () => {
     const {
       process: proc,

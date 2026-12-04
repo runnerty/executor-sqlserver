@@ -235,6 +235,14 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
 
       // Overwrites the database configuration to use SSH tunneling
       const local = tunnel.address() as AddressInfo;
+      // The driver connects to the local end of the tunnel, and with `encrypt` it validates the certificate of the
+      // database against `options.serverName` or, without it, against the address it connects to: the
+      // certificate of the real host would fail. It is validated against the host of the database, when it is a
+      // name: an IP address is not a name that TLS can send (tedious then validates against the tunnel's).
+      // (without the name of an instance, "host\\INSTANCE": it is not part of the name of the host)
+      const host = connectionConfig.server.split('\\')[0];
+      const options = connectionConfig.options as Record<string, unknown>;
+      if (options.serverName === undefined && host && !net.isIP(host)) options.serverName = host;
       connectionConfig.server = local.address;
       connectionConfig.port = local.port;
     }
