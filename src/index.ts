@@ -336,6 +336,27 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       );
       attempt.tunnel = tunnel;
       attempt.ssh = session;
+
+      // When the SSH server cannot open the forward (the database cannot be reached from it, or forwarding is not
+      // allowed), tunnel-ssh tells it only to the SSH session, where nobody listens, and leaves the local
+      // connection open: the driver would wait its whole connectionTimeout, and fail with an error about a local
+      // port. The session also fails when it is lost while the query runs. Either way the attempt fails here, and
+      // the local connections of the tunnel, useless without the session, are closed: the pool does not wait.
+      const local = new Set<net.Socket>();
+      tunnel.on('connection', (connection: net.Socket) => {
+        local.add(connection);
+        connection.on('close', () => local.delete(connection));
+      });
+      const where = `the database ${database.host}:${database.port}`;
+      session.on('error', (err: Error & { reason?: unknown }) => {
+        this.error(
+          err.reason !== undefined || /Channel open failure/.test(err.message)
+            ? `${where} could not be reached through the SSH server ${ssh.host}: ${err.message}`
+            : `the SSH session with ${ssh.host}, the tunnel to ${where}, failed: ${err.message}`,
+          attempt
+        );
+        for (const connection of local) connection.destroy();
+      });
       return tunnel;
     } catch (err) {
       socket.destroy();

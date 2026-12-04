@@ -192,6 +192,10 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
+/** How a process ended or, if it has not after `ms`, that it hangs. */
+const within = (settled: Promise<string>, ms: number): Promise<string> =>
+  Promise.race([settled, sleep(ms).then(() => 'still running')]);
+
 /** A port where nothing listens. */
 const freePort = async (): Promise<number> => {
   const server = net.createServer().listen(0, '127.0.0.1');
@@ -1143,6 +1147,68 @@ describe('ssh tunnel', () => {
     );
     assert.equal(await settled, 'resolved');
     await until(() => ssh.sessionsClosed === 1);
+  });
+
+  // tunnel-ssh tells that the SSH server could not open the forward only to the SSH session, and leaves the local
+  // connection open: the driver waited its whole connectionTimeout (15 s), and failed with an error about a local
+  // port that says nothing of the cause.
+  test('a database that the SSH server cannot reach fails the process at once, and says which', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer({ refuse: true });
+    const {
+      process: proc,
+      state,
+      settled
+    } = run(
+      { command: 'SELECT 1 AS one' },
+      [{ viaTcp: true, recordsets: [[{ one: 1 }]] }],
+      {},
+      {
+        config: {
+          server: '127.0.0.1',
+          port: dbPort,
+          ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile }
+        }
+      }
+    );
+    assert.equal(await within(settled, 2000), 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(
+      String(proc.err_output),
+      new RegExp(`127.0.0.1:${dbPort} could not be reached through the SSH server 127.0.0.1.*Channel open failure`)
+    );
+    assert.equal(ssh.forwards.length, 1);
+    await until(() => ssh.sessionsClosed === 1);
+  });
+
+  test('an SSH session that is lost while the query runs fails the process', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    const {
+      process: proc,
+      state,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT 1 AS one' },
+      [{ viaTcp: true, hang: true }],
+      {},
+      {
+        config: {
+          server: '127.0.0.1',
+          port: dbPort,
+          ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile }
+        }
+      }
+    );
+    await until(() => created.length === 1 && created[0].requests.length === 1);
+    ssh.sockets[0].resetAndDestroy();
+    assert.equal(await within(settled, 2000), 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /the SSH session with 127.0.0.1, the tunnel to the database/);
+    // (its query is cancelled, and its pool closed)
+    assert.equal(created[0].cancels, 1);
+    await until(() => created[0].closes === 1);
   });
 
   test('a private key that cannot be read fails the process before it connects', async () => {

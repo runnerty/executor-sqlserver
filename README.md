@@ -116,6 +116,7 @@ With `ssh`, each process opens its own tunnel: a local port that the SSH server 
 
 - **Set `ssh.hostFingerprint`.** Without it the executor does not verify which server answers at `ssh.host`: whoever can take its place in the network receives the connection to the database (and the password of `ssh.password`). The fingerprint is the one that `ssh` shows the first time it connects, or `ssh-keyscan -t ed25519 bastion.mydomain.com | ssh-keygen -lf -`. A server has a key for each algorithm: if the one that it presents is another one, the error of the process says which fingerprint it has.
 - Do not set `ssh.srcPort` unless you need a fixed port: two processes at the same time cannot listen on the same one.
+- When the SSH server cannot open the connection to `server`:`port` (the database cannot be reached from it, or it does not allow forwarding), the process fails at once with `the database <server>:<port> could not be reached through the SSH server <ssh.host>`. When the SSH session is lost while the query runs, the process fails too.
 
 ### Plan sample:
 
