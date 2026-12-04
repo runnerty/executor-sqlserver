@@ -69,28 +69,53 @@ Add in [config.json]:
 
 #### Configuration params:
 
-| Parameter              | Description                                                                                                                              |
-| :--------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
-| user                   | The sqlserver user to authenticate as.                                                                                                   |
-| password               | The password of that sqlserver user.                                                                                                     |
-| database               | Name of the database to use for this connection. (Optional)                                                                              |
-| server                 | The hostname of the database you are connecting to.                                                                                      |
-| port                   | The port number to connect to. (Default: 1433)                                                                                           |
-| domain                 | Once you set domain, driver will connect to SQL Server using domain login.                                                               |
-| connectionTimeout      | Connection timeout in ms (default: 15000).                                                                                               |
-| requestTimeout         | Request timeout in ms (default: 15000).                                                                                                  |
-| pool.max               | The maximum number of connections there can be in the pool (default: 10).                                                                |
-| pool.min               | The minimum of connections there can be in the pool (default: 0).                                                                        |
-| pool.idleTimeoutMillis | The Number of milliseconds before closing an unused connection (default: 60000).                                                         |
-| ssh.host               | Hostname or IP address of the ssh server.                                                                                                |
-| ssh.port               | Port number of the ssh server.                                                                                                           |
-| ssh.username           | Username for authentication on the ssh server.                                                                                           |
-| ssh.password           | Password for password-based user authentication on the ssh server.                                                                       |
-| ssh.privateKey         | Path of the file of a private key for either key-based or hostbased user authentication (OpenSSH format).                                |
-| ssh.passphrase         | For an encrypted private key, this is the passphrase used to decrypt it.                                                                 |
-| ssh.srcHost            | Hostname or IP address of the source server for outbound forwarding.                                                                     |
-| ssh.srcPort            | Port number of the source server for outbound forwarding.                                                                                |
-| options                | get more information about the options in the module documentation [node-mssql](https://tediousjs.github.io/tedious/api-connection.html) |
+| Parameter              | Description                                                                                                                                                                                                                  |
+| :--------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| user                   | The sqlserver user to authenticate as.                                                                                                                                                                                       |
+| password               | The password of that sqlserver user.                                                                                                                                                                                         |
+| database               | Name of the database to use for this connection. (Optional)                                                                                                                                                                  |
+| server                 | The hostname of the database you are connecting to.                                                                                                                                                                          |
+| port                   | The port number to connect to. (Default: 1433)                                                                                                                                                                               |
+| domain                 | Once you set domain, driver will connect to SQL Server using domain login.                                                                                                                                                   |
+| connectionTimeout      | Connection timeout in ms (default: 15000).                                                                                                                                                                                   |
+| requestTimeout         | Request timeout in ms (default: 15000).                                                                                                                                                                                      |
+| pool.max               | The maximum number of connections there can be in the pool (default: 10).                                                                                                                                                    |
+| pool.min               | The minimum of connections there can be in the pool (default: 0).                                                                                                                                                            |
+| pool.idleTimeoutMillis | The Number of milliseconds before closing an unused connection (default: 60000).                                                                                                                                             |
+| ssh.host               | Hostname or IP address of the ssh server. With `ssh`, the connection to the database goes through an SSH tunnel to this server.                                                                                              |
+| ssh.port               | Port number of the ssh server. (Default: 22)                                                                                                                                                                                 |
+| ssh.username           | Username for authentication on the ssh server.                                                                                                                                                                               |
+| ssh.password           | Password for password-based user authentication on the ssh server.                                                                                                                                                           |
+| ssh.privateKey         | Path of the file of a private key for either key-based or hostbased user authentication (OpenSSH format).                                                                                                                    |
+| ssh.passphrase         | For an encrypted private key, this is the passphrase used to decrypt it.                                                                                                                                                     |
+| ssh.hostFingerprint    | The SHA256 fingerprint of the host key of the ssh server, as OpenSSH prints it (`SHA256:...`), or a list of them. The tunnel is only opened to a server with that key. **Without it the key of the server is not verified.** |
+| ssh.srcHost            | Local address where the tunnel listens. (Default: 127.0.0.1)                                                                                                                                                                 |
+| ssh.srcPort            | Local port where the tunnel listens. (Default: a free port, a different one for each process)                                                                                                                                |
+| options                | get more information about the options in the module documentation [node-mssql](https://tediousjs.github.io/tedious/api-connection.html)                                                                                     |
+
+#### SSH tunnel:
+
+With `ssh`, each process opens its own tunnel: a local port that the SSH server forwards to `server`:`port`, which are then the address and the port of the database as the SSH server sees them. The tunnel is closed when the process ends.
+
+```json
+{
+  "id": "sqlserver_default",
+  "type": "@runnerty-executor-sqlserver",
+  "user": "sa",
+  "password": "yourStrong(!)Password",
+  "server": "10.0.0.12",
+  "port": 1433,
+  "ssh": {
+    "host": "bastion.mydomain.com",
+    "username": "runnerty",
+    "privateKey": "/etc/runnerty/keys/id_ed25519",
+    "hostFingerprint": "SHA256:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfG"
+  }
+}
+```
+
+- **Set `ssh.hostFingerprint`.** Without it the executor does not verify which server answers at `ssh.host`: whoever can take its place in the network receives the connection to the database (and the password of `ssh.password`). The fingerprint is the one that `ssh` shows the first time it connects, or `ssh-keyscan -t ed25519 bastion.mydomain.com | ssh-keygen -lf -`. A server has a key for each algorithm: if the one that it presents is another one, the error of the process says which fingerprint it has.
+- Do not set `ssh.srcPort` unless you need a fixed port: two processes at the same time cannot listen on the same one.
 
 ### Plan sample:
 

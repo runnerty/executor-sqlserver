@@ -65,8 +65,15 @@
             },
             "passphrase": {
               "type": "string"
+            },
+            "hostFingerprint": {
+              "type": ["string", "array"],
+              "items": {
+                "type": "string"
+              }
             }
-          }
+          },
+          "required": ["host"]
         },
         "pool": {
           "type": "object",

@@ -4,10 +4,12 @@ import sql = require('mssql');
 import tunnelSsh = require('tunnel-ssh');
 import Excel = require('exceljs');
 import csv = require('fast-csv');
+import crypto = require('crypto');
 import fs = require('fs');
+import net = require('net');
 import path = require('path');
 import { Transform } from 'stream';
-import type { Server } from 'net';
+import type { AddressInfo, Server } from 'net';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
 
@@ -45,6 +47,12 @@ interface SqlServerParams {
     /** The path of the file of the private key. */
     privateKey?: string;
     passphrase?: string;
+    /**
+     * The SHA256 fingerprint of the host key of the SSH server, as OpenSSH prints it ("SHA256:..."), or a list
+     * of them. Without it the key of the server is not verified.
+     */
+    hostFingerprint?: string | string[];
+    /** The local address and port where the tunnel listens (127.0.0.1, and a free port, by default). */
     srcHost?: string;
     srcPort?: string | number;
   };
@@ -72,11 +80,24 @@ interface Attempt {
   pool?: sql.ConnectionPool;
   /** The connection of the pool: it cannot be closed while it connects. */
   connecting?: Promise<unknown>;
+  /** The local end of its SSH tunnel, and the session with the SSH server. */
   tunnel?: Server;
+  ssh?: { end(): unknown };
   request?: sql.Request;
 }
 
 const newAttempt = (): Attempt => ({ ended: false, endOptions: { end: 'end' } });
+
+/** The SHA256 fingerprint of a host key as OpenSSH prints it: "SHA256:" and its base64 without padding. */
+const fingerprintOf = (hostKey: Buffer): string =>
+  `SHA256:${crypto.createHash('sha256').update(hostKey).digest('base64').replace(/=+$/, '')}`;
+
+/** A fingerprint as the config gives it (also without "SHA256:", or with padding), written as fingerprintOf does. */
+const normalFingerprint = (fingerprint: string): string =>
+  `SHA256:${String(fingerprint)
+    .trim()
+    .replace(/^SHA256:/i, '')
+    .replace(/=+$/, '')}`;
 
 /** What a file export gives: the first row and how many rows were written. */
 interface Exported {
@@ -162,6 +183,8 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       if (exportFile) await fsp.access(path.dirname(exportFile));
     }
 
+    // (without it, the tunnel would be asked to an SSH server of this machine)
+    if (params.ssh && !params.ssh.host) throw new Error('execute-sqlserver: ssh needs the host of the SSH server');
     const privateKey = params.ssh?.privateKey ? await fsp.readFile(params.ssh.privateKey) : undefined;
 
     const defaultOptions = {
@@ -194,34 +217,19 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     if (attempt.ended) return;
 
     if (params.ssh) {
-      const srcHost = params.ssh.srcHost || '127.0.0.1';
-      const srcPort = Number(params.ssh.srcPort) || (connectionConfig.port as number);
-
-      const [tunnel] = await tunnelSsh.createTunnel(
-        { autoClose: false, reconnectOnError: false },
-        { host: srcHost, port: srcPort },
-        {
-          host: params.ssh.host,
-          port: Number(params.ssh.port) || 22,
-          username: params.ssh.username,
-          password: params.ssh.password,
-          privateKey,
-          passphrase: params.ssh.passphrase
-        },
-        {
-          srcAddr: srcHost,
-          srcPort: srcPort,
-          dstAddr: connectionConfig.server,
-          dstPort: connectionConfig.port as number
-        }
+      const tunnel = await this.openTunnel(
+        params.ssh,
+        privateKey,
+        { host: connectionConfig.server, port: connectionConfig.port as number },
+        attempt
       );
-      attempt.tunnel = tunnel;
       // (killed while the tunnel was opened: it is closed, and nothing else is done)
       if (attempt.ended) return this._release(attempt);
 
       // Overwrites the database configuration to use SSH tunneling
-      connectionConfig.server = srcHost;
-      connectionConfig.port = srcPort;
+      const local = tunnel.address() as AddressInfo;
+      connectionConfig.server = local.address;
+      connectionConfig.port = local.port;
     }
 
     // A pool of its own: the global pool of mssql (sql.connect) is shared by every process of Runnerty, with
@@ -247,6 +255,81 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       return await this.queryToCSV(request, query, params.csvFileExport, params.csvOptions);
     } else {
       await this.executeQuery(request, query, attempt);
+    }
+  }
+
+  /**
+   * Opens the SSH tunnel of an attempt: a local port that forwards, through the SSH server, to the database.
+   * Without `ssh.srcPort` the port is a free one that the system chooses: with a fixed one (it was the port of
+   * the database) two processes at the same time, or a database in the same machine, find it in use.
+   */
+  async openTunnel(
+    ssh: NonNullable<SqlServerParams['ssh']>,
+    privateKey: Buffer | undefined,
+    database: { host: string; port: number },
+    attempt: Attempt
+  ): Promise<Server> {
+    const srcHost = ssh.srcHost || '127.0.0.1';
+    const srcPort = Number(ssh.srcPort) || 0;
+
+    // The host key of the SSH server is verified when the config says which one it is.
+    const fingerprints = ssh.hostFingerprint ? [ssh.hostFingerprint].flat().map(normalFingerprint) : undefined;
+    let refused: string | undefined;
+    const hostVerifier = (hostKey: Buffer): boolean => {
+      const fingerprint = fingerprintOf(hostKey);
+      if (fingerprints?.includes(fingerprint)) return true;
+      refused = fingerprint;
+      return false;
+    };
+
+    // The connection to the SSH server is opened here and given to ssh2: when tunnel-ssh cannot open the tunnel
+    // (its local port is in use) it rejects without closing the SSH session that it had opened, and gives no way
+    // to close it. Destroying this socket does.
+    const socket = net.connect({ host: ssh.host, port: Number(ssh.port) || 22 });
+    socket.on('error', () => undefined);
+    const listeners = process.listeners('uncaughtException');
+    try {
+      const [tunnel, session] = await tunnelSsh.createTunnel(
+        { autoClose: false, reconnectOnError: false },
+        // ("0" and not 0: tunnel-ssh takes the port 0 as no port at all, and then listens on every address of
+        // the machine instead of on this one)
+        { host: srcHost, port: (srcPort || '0') as number },
+        {
+          sock: socket,
+          host: ssh.host,
+          port: Number(ssh.port) || 22,
+          username: ssh.username,
+          password: ssh.password,
+          privateKey,
+          passphrase: ssh.passphrase,
+          hostVerifier: fingerprints ? hostVerifier : undefined
+        },
+        {
+          srcAddr: srcHost,
+          srcPort: srcPort || undefined,
+          dstAddr: database.host,
+          dstPort: database.port
+        }
+      );
+      attempt.tunnel = tunnel;
+      attempt.ssh = session;
+      return tunnel;
+    } catch (err) {
+      socket.destroy();
+      // (tunnel-ssh also listens to the uncaught exceptions of the whole process while it starts to listen, and
+      // when it cannot listen it leaves that listener for ever)
+      for (const listener of process.listeners('uncaughtException')) {
+        if (!listeners.includes(listener) && /reject\(error\)/.test(String(listener))) {
+          process.removeListener('uncaughtException', listener);
+        }
+      }
+      if (refused) {
+        throw new Error(
+          `the host key of the SSH server ${ssh.host} (${refused}) is not the one of ssh.hostFingerprint`,
+          { cause: err }
+        );
+      }
+      throw err;
     }
   }
 
@@ -404,20 +487,23 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
 
   /** Closes the pool and the tunnel of an attempt (once). */
   _release(attempt: Attempt): void {
-    const { pool, connecting, tunnel } = attempt;
-    attempt.pool = attempt.connecting = attempt.tunnel = undefined;
-    if (pool) {
-      // (a pool that is connecting cannot be closed: it is closed when it has connected; one that could not
-      // connect has nothing to close)
-      (connecting ?? Promise.resolve())
-        .then(
-          () => pool.close(),
-          () => undefined
-        )
-        .catch(err => this.logger.log('warn', `execute-sqlserver: closing the connection: ${err}`));
-    }
+    const { pool, connecting, tunnel, ssh } = attempt;
+    attempt.pool = attempt.connecting = attempt.tunnel = attempt.ssh = undefined;
     // (it stops listening at once; the connections of the pool through it end when the pool closes them)
     tunnel?.close();
+    // (a pool that is connecting cannot be closed: it is closed when it has connected; one that could not
+    // connect has nothing to close)
+    const closed = pool
+      ? (connecting ?? Promise.resolve())
+          .then(
+            () => pool.close(),
+            () => undefined
+          )
+          .catch(err => this.logger.log('warn', `execute-sqlserver: closing the connection: ${err}`))
+      : Promise.resolve();
+    // The SSH session ends with the tunnel, when its last connection is closed. It is also ended here, when
+    // the pool has closed its own: a connection that stays open would keep the session for ever.
+    if (ssh) void closed.then(() => ssh.end());
   }
 
   /**

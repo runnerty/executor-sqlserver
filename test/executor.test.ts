@@ -1,5 +1,6 @@
 import { test, describe, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import fs from 'node:fs';
@@ -746,32 +747,43 @@ const sshKeyPair = (): { private: string; public: string } => {
 };
 
 describe('ssh tunnel', () => {
-  test('the connection goes through the tunnel, which is closed at the end', async () => {
-    // The "database": a TCP server that answers "pong" to "ping".
+  /** The "database": a TCP server that answers "pong" to "ping". */
+  const database = async (): Promise<number> => {
     const db = net.createServer(socket => socket.on('data', () => socket.write('pong'))).listen(0, '127.0.0.1');
     await EventEmitter.once(db, 'listening');
     cleanups.push(() => new Promise(resolve => db.close(resolve)));
-    const dbPort = (db.address() as net.AddressInfo).port;
+    return (db.address() as net.AddressInfo).port;
+  };
 
-    // An SSH server that accepts the key of the test and forwards to where it is asked.
+  /** An SSH server that accepts the key of the test and forwards to where it is asked. */
+  const sshServer = async () => {
     const clientKey = sshKeyPair();
-    const keyFile = tmpFile('id_ed25519');
+    const keyFile = tmpFile(`id_ed25519_${tmpFiles.length}`);
     fs.writeFileSync(keyFile, clientKey.private, { mode: 0o600 });
-    const allowed = sshUtils.parseKey(clientKey.public) as ReturnType<typeof sshUtils.parseKey> & {
-      getPublicSSH(): Buffer;
+    const publicSSH = (key: string): Buffer =>
+      (sshUtils.parseKey(key) as unknown as { getPublicSSH(): Buffer }).getPublicSSH();
+    const allowed = publicSSH(clientKey.public);
+    const hostKey = sshKeyPair();
+    const state = {
+      port: 0,
+      keyFile,
+      /** The fingerprint of its host key, as `ssh-keygen -l` prints it. */
+      fingerprint: `SHA256:${createHash('sha256').update(publicSSH(hostKey.public)).digest('base64').replace(/=+$/, '')}`,
+      forwards: [] as { destIP: string; destPort: number }[],
+      sessions: 0,
+      sessionsClosed: 0
     };
-    const forwards: { destIP: string; destPort: number }[] = [];
-    let sessionsClosed = 0;
-    const ssh = new SshServer({ hostKeys: [sshKeyPair().private] }, client => {
+    const ssh = new SshServer({ hostKeys: [hostKey.private] }, client => {
+      state.sessions++;
       client.on('authentication', ctx => {
-        if (ctx.method === 'publickey' && ctx.username === 'runner' && ctx.key.data.equals(allowed.getPublicSSH())) {
+        if (ctx.method === 'publickey' && ctx.username === 'runner' && ctx.key.data.equals(allowed)) {
           return ctx.accept();
         }
         ctx.reject(['publickey']);
       });
       client.on('ready', () => {
         client.on('tcpip', (accept, reject, info) => {
-          forwards.push(info);
+          state.forwards.push(info);
           const upstream = net.connect(info.destPort, info.destIP, () => {
             const channel = accept();
             channel.pipe(upstream).pipe(channel);
@@ -780,11 +792,17 @@ describe('ssh tunnel', () => {
         });
       });
       client.on('error', () => {});
-      client.on('close', () => sessionsClosed++);
+      client.on('close', () => state.sessionsClosed++);
     }).listen(0, '127.0.0.1');
     await EventEmitter.once(ssh, 'listening');
     cleanups.push(() => new Promise(resolve => ssh.close(() => resolve(undefined))));
-    const sshPort = (ssh.address() as net.AddressInfo).port;
+    state.port = (ssh.address() as net.AddressInfo).port;
+    return state;
+  };
+
+  test('the connection goes through the tunnel, which is closed at the end', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
     const srcPort = await freePort();
 
     const { state, settled, created } = run(
@@ -797,9 +815,9 @@ describe('ssh tunnel', () => {
           port: dbPort,
           ssh: {
             host: '127.0.0.1',
-            port: String(sshPort),
+            port: String(ssh.port),
             username: 'runner',
-            privateKey: keyFile,
+            privateKey: ssh.keyFile,
             srcPort: String(srcPort)
           }
         }
@@ -811,14 +829,152 @@ describe('ssh tunnel', () => {
     assert.equal(created[0].config.server, '127.0.0.1');
     assert.equal(created[0].config.port, srcPort);
     assert.deepEqual(
-      forwards.map(f => [f.destIP, f.destPort]),
+      ssh.forwards.map(f => [f.destIP, f.destPort]),
       [['127.0.0.1', dbPort]]
     );
     // When the pool is closed, the tunnel is too: its port is free and the SSH session ends.
-    await until(() => sessionsClosed === 1);
+    await until(() => ssh.sessionsClosed === 1);
     const again = net.createServer().listen(srcPort, '127.0.0.1');
     await EventEmitter.once(again, 'listening');
     await new Promise(resolve => again.close(resolve));
+  });
+
+  // Without ssh.srcPort the tunnel listened on the port of the database: two processes at the same time (or a
+  // database in the same machine) found it in use.
+  test('without srcPort, each process has its tunnel on a free port of the loopback address', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    const config = {
+      server: '127.0.0.1',
+      port: dbPort,
+      ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile }
+    };
+    const script = [{ viaTcp: true, hang: true }];
+    const a = run({ command: 'SELECT 1 AS one' }, script, {}, { config });
+    const b = run({ command: 'SELECT 1 AS one' }, script, {}, { config });
+    // (the pools of both are made by the fake of the last run)
+    const pools = b.created;
+    await until(() => pools.length === 2 && pools.every(pool => pool.requests.length === 1));
+
+    const ports = pools.map(pool => pool.config.port as number);
+    assert.notEqual(ports[0], ports[1]);
+    assert.equal(ports.includes(dbPort), false);
+    assert.deepEqual(
+      pools.map(pool => pool.config.server),
+      ['127.0.0.1', '127.0.0.1']
+    );
+    // (the tunnels are not open to other machines)
+    for (const { executor } of [a, b]) {
+      const address = executor.attemptState.tunnel?.address() as net.AddressInfo;
+      assert.equal(address.address, '127.0.0.1');
+      assert.equal(ports.includes(address.port), true);
+    }
+
+    for (const pool of pools) pool.requests[0].answer?.({ recordsets: [[{ one: 1 }]] });
+    assert.equal(await a.settled, 'resolved');
+    assert.equal(await b.settled, 'resolved');
+    assert.equal(ssh.sessions, 2);
+    await until(() => ssh.sessionsClosed === 2);
+  });
+
+  test('a tunnel that cannot listen (its srcPort is in use) fails the process and leaves nothing open', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    const busy = net.createServer().listen(0, '127.0.0.1');
+    await EventEmitter.once(busy, 'listening');
+    cleanups.push(() => new Promise(resolve => busy.close(resolve)));
+    const listeners = process.listenerCount('uncaughtException');
+
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT 1' },
+      [{ viaTcp: true, recordsets: [] }],
+      {},
+      {
+        config: {
+          server: '127.0.0.1',
+          port: dbPort,
+          ssh: {
+            host: '127.0.0.1',
+            port: ssh.port,
+            username: 'runner',
+            privateKey: ssh.keyFile,
+            srcPort: (busy.address() as net.AddressInfo).port
+          }
+        }
+      }
+    );
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /EADDRINUSE/);
+    assert.equal(created.length, 0);
+    // The SSH session that was opened for the tunnel is closed, and nothing is left listening to the process:
+    assert.equal(ssh.sessions, 1);
+    await until(() => ssh.sessionsClosed === 1);
+    assert.equal(process.listenerCount('uncaughtException'), listeners);
+  });
+
+  // Without ssh.hostFingerprint the key of the SSH server is not verified: whoever answers at its address is
+  // given the tunnel (and the password, with password authentication).
+  test('hostFingerprint: the tunnel is opened to the server that has that key', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    for (const hostFingerprint of [
+      ssh.fingerprint,
+      ssh.fingerprint.replace('SHA256:', ''),
+      ['SHA256:other', ssh.fingerprint]
+    ]) {
+      const { settled } = run(
+        { command: 'SELECT 1 AS one' },
+        [{ viaTcp: true, recordsets: [[{ one: 1 }]] }],
+        {},
+        {
+          config: {
+            server: '127.0.0.1',
+            port: dbPort,
+            ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile, hostFingerprint }
+          }
+        }
+      );
+      assert.equal(await settled, 'resolved');
+    }
+    await until(() => ssh.sessionsClosed === 3);
+  });
+
+  test('hostFingerprint: a server with another key fails the process, which does not connect', async () => {
+    const dbPort = await database();
+    const ssh = await sshServer();
+    const {
+      process: proc,
+      settled,
+      created
+    } = run(
+      { command: 'SELECT 1 AS one' },
+      [{ viaTcp: true, recordsets: [[{ one: 1 }]] }],
+      {},
+      {
+        config: {
+          server: '127.0.0.1',
+          port: dbPort,
+          ssh: {
+            host: '127.0.0.1',
+            port: ssh.port,
+            username: 'runner',
+            privateKey: ssh.keyFile,
+            hostFingerprint: 'SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+          }
+        }
+      }
+    );
+    assert.equal(await settled, 'rejected');
+    // (the error says which key the server has, as ssh does)
+    assert.match(String(proc.err_output), /hostFingerprint/);
+    assert.ok(String(proc.err_output).includes(ssh.fingerprint));
+    assert.equal(created.length, 0);
+    assert.deepEqual(ssh.forwards, []);
+    await until(() => ssh.sessionsClosed === ssh.sessions);
   });
 
   test('a private key that cannot be read fails the process before it connects', async () => {
@@ -836,6 +992,17 @@ describe('ssh tunnel', () => {
     );
     assert.equal(await settled, 'rejected');
     assert.match(String(proc.err_output), /ENOENT.*\/not\/there\/id_rsa/);
+    assert.equal(created.length, 0);
+  });
+
+  test('ssh without the host of the SSH server fails the process before it connects', async () => {
+    const {
+      process: proc,
+      settled,
+      created
+    } = run({ command: 'SELECT 1' }, [{ recordsets: [] }], {}, { config: { ssh: { username: 'runner' } } });
+    assert.equal(await settled, 'rejected');
+    assert.match(String(proc.err_output), /ssh needs the host/);
     assert.equal(created.length, 0);
   });
 
