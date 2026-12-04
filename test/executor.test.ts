@@ -13,6 +13,8 @@ import { Server as SshServer, utils as sshUtils } from 'ssh2';
 import { LITERAL_VALUES } from '@runnerty/module-core';
 import type { ExecutorProcess } from '@runnerty/module-core';
 import SqlServerExecutor = require('../src/index');
+import { columns, done, errorToken, fakeTds, row } from './fake-tds';
+import type { Column, FakeTds } from './fake-tds';
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 const until = async (condition: () => boolean, ms = 3000): Promise<void> => {
@@ -1211,6 +1213,37 @@ describe('ssh tunnel', () => {
     await until(() => created[0].closes === 1);
   });
 
+  test('an SSH session that is lost while the query runs fails the process (real mssql)', async () => {
+    // (the database never answers the query)
+    const server = await fakeTds(() => undefined);
+    cleanups.push(() => server.close());
+    const ssh = await sshServer();
+    const {
+      process: proc,
+      state,
+      settled
+    } = run(
+      { command: 'SELECT forever' },
+      [],
+      {},
+      {
+        fake: false,
+        config: {
+          server: '127.0.0.1',
+          port: server.port,
+          requestTimeout: 0,
+          ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile }
+        }
+      }
+    );
+    await until(() => server.queries.length === 1);
+    ssh.sockets[0].resetAndDestroy();
+    assert.equal(await within(settled, 2000), 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), new RegExp(`the tunnel to the database 127.0.0.1:${server.port}, failed`));
+    await until(() => server.open === 0);
+  });
+
   // Through the tunnel the driver connects to 127.0.0.1, and with `encrypt` it validated the certificate of the
   // database against that address: a certificate of the real host failed without trustServerCertificate.
   test('the certificate of the database is validated against its host name, not the local end of the tunnel', async () => {
@@ -1294,5 +1327,79 @@ describe('ssh tunnel', () => {
     assert.equal(await settled, 'rejected');
     assert.match(String(proc.err_output), /ECONNREFUSED/);
     assert.equal(created.length, 0);
+  });
+});
+
+// With the real mssql (and tedious) against a fake SQL Server: what the fake pool cannot show, and what would change
+// with a new version of mssql.
+describe('with the client of mssql', () => {
+  const users: Column[] = [
+    { name: 'id', type: 'int' },
+    { name: 'name', type: 'nvarchar' }
+  ];
+  const start = async (answer: Parameters<typeof fakeTds>[0]): Promise<FakeTds> => {
+    const server = await fakeTds(answer);
+    cleanups.push(() => server.close());
+    return server;
+  };
+  const runWith = (server: FakeTds, exec: Record<string, unknown>) =>
+    run(exec, [], {}, { fake: false, config: { server: '127.0.0.1', port: server.port, requestTimeout: 0 } });
+
+  test('the rows of a query with inputs are the data of the process', async () => {
+    const server = await start(connection =>
+      connection.send([columns(users), row(users, [1, 'ana']), row(users, [2, null]), done(0, 2)])
+    );
+    const {
+      process: proc,
+      state,
+      settled
+    } = runWith(server, { command: 'SELECT id, name FROM users WHERE id > @id', inputs: { id: 0 } });
+    assert.equal(await within(settled, 5000), 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+    assert.deepEqual(JSON.parse(String(proc.data_output)), [
+      { id: 1, name: 'ana' },
+      { id: 2, name: null }
+    ]);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_COUNTROWS, 2);
+    assert.equal(proc.extra_output?.PROCESS_EXEC_DB_FIRSTROW_NAME, 'ana');
+    // (with inputs, the query is sent apart from its values: sp_executesql)
+    assert.equal(server.queries.length, 1);
+    assert.ok(server.queries[0].includes('SELECT id, name FROM users WHERE id > @id'));
+    await until(() => server.open === 0);
+  });
+
+  test('an error of the server after some rows of an export fails the process once', async () => {
+    const server = await start(connection =>
+      connection.send([
+        columns(users),
+        row(users, [1, 'ana']),
+        row(users, [2, 'luis']),
+        errorToken('Arithmetic overflow error converting expression to data type int.', 8115),
+        done(0x02)
+      ])
+    );
+    const file = tmpFile('error-mid.csv');
+    const {
+      process: proc,
+      state,
+      settled
+    } = runWith(server, { command: 'SELECT id, name FROM users', csvFileExport: file });
+    assert.equal(await within(settled, 5000), 'rejected');
+    await sleep(50);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.match(String(proc.err_output), /Arithmetic overflow error/);
+    await until(() => server.open === 0);
+  });
+
+  test('a killed process cancels its query in the server and closes its connection', async () => {
+    // (the server sends the columns, and then nothing until the query is cancelled)
+    const server = await start(connection => connection.send([columns(users)], false));
+    const { executor, state, settled } = runWith(server, { command: 'SELECT id, name FROM slow' });
+    await until(() => server.queries.length === 1);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await within(settled, 2000), 'rejected');
+    await until(() => server.open === 0);
+    assert.equal(server.attentions, 1);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
   });
 });
