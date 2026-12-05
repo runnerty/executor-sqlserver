@@ -189,6 +189,7 @@ SELECT * FROM @GV(TABLE) WHERE year = @GV(YEAR)
 - What comes from outside the plan is data: the expressions that it contains are not evaluated (`@ENV(SECRET)` inside a row reaches the query as that text).
 - **Neither `@GV` nor `@GVQ` escape the value.** `@GVQ` only puts the quotes: a value with a quote in it ends the text and the rest is read as SQL (`o'brien' OR '1'='1`). Use them for what the plan itself decides (a date, the name of a table, a number that it computes), and `inputs` for the rest.
 - The interpreter has no function that escapes a text for SQL Server: `@GVESCAPE` and `@ESCAPE` put a backslash before a quote, which SQL Server does not read as an escape (it doubles the quote). There is no safe way to write a value from outside in the text of the query.
+- `runnerty validate` warns of a value from outside the plan written in the query (an output, a row, a result, a value that a process shares from data, a custom value that the API can give), also in a `command_file` and through `args`, with the line of the file. See [what it checks](https://docs.runnerty.io/validate-and-inspect/#what-it-checks).
 
 ### Generation of files:
 
