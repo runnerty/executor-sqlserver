@@ -303,7 +303,7 @@ describe('queries', () => {
     assert.equal(config.database, 'master');
     assert.equal(config.user, 'sa');
     assert.deepEqual(config.pool, { max: 3, min: 0, idleTimeoutMillis: 60000 });
-    assert.deepEqual(config.options, { encrypt: false, enableArithAbort: true, appName: 'Runnerty', useUTC: false });
+    assert.deepEqual(config.options, { encrypt: true, enableArithAbort: true, appName: 'Runnerty', useUTC: false });
   });
 
   test('the timeouts of the connection and of a query are given to mssql (also as connectTimeout)', async () => {
@@ -1232,6 +1232,8 @@ describe('ssh tunnel', () => {
           server: '127.0.0.1',
           port: server.port,
           requestTimeout: 0,
+          // (the fake server does not encrypt)
+          options: { encrypt: false },
           ssh: { host: '127.0.0.1', port: ssh.port, username: 'runner', privateKey: ssh.keyFile }
         }
       }
@@ -1343,7 +1345,22 @@ describe('with the client of mssql', () => {
     return server;
   };
   const runWith = (server: FakeTds, exec: Record<string, unknown>) =>
-    run(exec, [], {}, { fake: false, config: { server: '127.0.0.1', port: server.port, requestTimeout: 0 } });
+    run(exec, [], {}, { fake: false, config: { ...unencrypted(server), requestTimeout: 0 } });
+  // (the fake server does not encrypt: an unencrypted connection has to be asked for)
+  const unencrypted = (server: FakeTds) => ({ server: '127.0.0.1', port: server.port, options: { encrypt: false } });
+
+  test('a connection is encrypted by default: a server that cannot encrypt is refused', async () => {
+    const server = await start(connection => connection.send([done(0, 0)]));
+    const { process: proc, settled } = run(
+      { command: 'SELECT 1' },
+      [],
+      {},
+      { fake: false, config: { server: '127.0.0.1', port: server.port } }
+    );
+    assert.equal(await within(settled, 5000), 'rejected');
+    assert.match(String(proc.err_output), /Server did not negotiate encryption/);
+    assert.equal(server.queries.length, 0);
+  });
 
   test('the rows of a query with inputs are the data of the process', async () => {
     const server = await start(connection =>

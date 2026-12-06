@@ -197,8 +197,9 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     if (params.ssh && !params.ssh.host) throw new Error('execute-sqlserver: ssh needs the host of the SSH server');
     const privateKey = params.ssh?.privateKey ? await fsp.readFile(params.ssh.privateKey) : undefined;
 
+    // (encrypted by default, as mssql and tedious: TLS 1.3 with the post-quantum key exchange of Node >= 22.20)
     const defaultOptions = {
-      encrypt: false,
+      encrypt: true,
       enableArithAbort: true,
       appName: 'Runnerty'
     };
