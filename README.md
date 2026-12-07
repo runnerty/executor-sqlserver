@@ -20,7 +20,7 @@ Through NPM
 npm i @runnerty/executor-sqlserver
 ```
 
-Version 5 of this module is for Runnerty 4 (Node.js 22.22.2 or later, or 24.15.0 or later). With Runnerty 3, install version 4: `npm i @runnerty/executor-sqlserver@4`.
+Version 5 of this module is for Runnerty 4 (Node.js 24.15.0 or later). With Runnerty 3, install version 4: `npm i @runnerty/executor-sqlserver@4`.
 
 You can also add modules to your project with [runnerty]
 

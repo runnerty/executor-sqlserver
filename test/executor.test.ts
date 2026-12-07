@@ -763,7 +763,7 @@ describe('exports to a file', () => {
     return {
       seen,
       end: async () => {
-        seen.content = fs.readFileSync(file, encoding);
+        seen.content = encoding ? fs.readFileSync(file, encoding) : fs.readFileSync(file);
       }
     };
   };
