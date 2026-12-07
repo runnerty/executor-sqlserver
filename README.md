@@ -198,7 +198,7 @@ You only have to indicate the corresponding property in the parameters:
 
 - A process writes one file: with more than one of these properties, `fileExport` is the one that is used, then `xlsxFileExport`, then `csvFileExport`.
 - The folder of the file must exist: if not, the process fails before it connects.
-- The process ends when the file is complete.
+- The file is written to a temporary file next to it (`<file>.<random>.tmp`), which takes its place when it is complete, with the permissions of the file it replaces. The process ends when the file is complete. If the query fails, the file cannot be written or the process is killed, the temporary file is removed and the file that was there (the last good export) is left as it was; what a killed attempt was writing is stopped, so it never writes in the file of its retry. When the temporary file cannot be created (a folder that cannot be written, with a file that can), the file is written in place, and removed if the export does not end well.
 
 #### XLSX
 

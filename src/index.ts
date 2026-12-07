@@ -8,10 +8,12 @@ import crypto = require('crypto');
 import fs = require('fs');
 import net = require('net');
 import path = require('path');
-import { Transform } from 'stream';
+import { Transform, finished } from 'stream';
 import type { AddressInfo, Server } from 'net';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
+import { commitFile, replacedFile, writtenPath } from './replace-file';
+import type { ReplacedFile } from './replace-file';
 
 const fsp = fs.promises;
 
@@ -89,9 +91,12 @@ interface Attempt {
   tunnel?: Server;
   ssh?: { end(): unknown };
   request?: sql.Request;
+  /** The file that it is exporting, and the streams that write it: an export that is not complete yet. */
+  exportFile?: ReplacedFile;
+  streams: { destroy(): unknown }[];
 }
 
-const newAttempt = (): Attempt => ({ ended: false, endOptions: { end: 'end' } });
+const newAttempt = (): Attempt => ({ ended: false, endOptions: { end: 'end' }, streams: [] });
 
 /** The SHA256 fingerprint of a host key as OpenSSH prints it: "SHA256:" and its base64 without padding. */
 const fingerprintOf = (hostKey: Buffer): string =>
@@ -274,12 +279,18 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
 
     if (params.localInFile) {
       await this.csvToBulkInsert(request, params, attempt);
-    } else if (params.fileExport) {
-      return await this.executeJSONFileExport(request, query, params.fileExport);
-    } else if (params.xlsxFileExport) {
-      return await this.queryToXLSX(request, query, params);
-    } else if (params.csvFileExport) {
-      return await this.queryToCSV(request, query, params.csvFileExport, params.csvOptions);
+    } else if (params.fileExport || params.xlsxFileExport || params.csvFileExport) {
+      let exported: Exported | undefined;
+      if (params.fileExport) {
+        exported = await this.executeJSONFileExport(request, query, params.fileExport, attempt);
+      } else if (params.xlsxFileExport) {
+        exported = await this.queryToXLSX(request, query, params, attempt);
+      } else {
+        exported = await this.queryToCSV(request, query, params.csvFileExport as string, params.csvOptions, attempt);
+      }
+      // The file is complete: it takes the place of the one there was before the process ends.
+      if (exported) await this.commitExport(attempt);
+      return exported;
     } else {
       await this.executeQuery(request, query, attempt);
     }
@@ -401,12 +412,71 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   }
 
   /**
-   * Runs a query whose rows go, as they arrive, to a stream that writes a file. It ends when the file is
-   * complete, and fails with the first error of the query, of the rows' stream or of the file.
+   * Opens the file of an export: a temporary file next to it (see replacedFile), which takes its place when the
+   * export is complete. Nothing if the attempt was killed meanwhile. The streams of an export are of its attempt:
+   * they are destroyed if it does not end well (an error, a kill), so that a killed attempt does not write in the
+   * file of its retry.
    */
-  streamToFile(request: sql.Request, query: string, rows: NodeJS.ReadWriteStream, file: string): Promise<Exported> {
+  async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
+    attempt.exportFile = await replacedFile(file);
+    if (attempt.ended) {
+      this.discardExport(attempt);
+      return;
+    }
+    const output = fs.createWriteStream(writtenPath(attempt.exportFile));
+    attempt.streams.push(output);
+    return output;
+  }
+
+  /**
+   * The export is complete: its file takes the place of the one there was. (Then it is not of the attempt any
+   * more: a kill that comes later does not remove it.)
+   */
+  async commitExport(attempt: Attempt): Promise<void> {
+    const output = attempt.exportFile;
+    if (!output) return;
+    attempt.streams = [];
+    if (!output.inPlace) await commitFile(output);
+    if (attempt.exportFile === output) attempt.exportFile = undefined;
+  }
+
+  /**
+   * An export that did not end well (an error, a kill): its streams are destroyed, so that nothing else is
+   * written and its file is closed, and what it wrote is removed: its temporary file, and the file that was there
+   * is left as it was. (Written in place, the file itself, which is not complete.)
+   */
+  discardExport(attempt: Attempt): void {
+    for (const one of attempt.streams.splice(0)) one.destroy();
+    const output = attempt.exportFile;
+    attempt.exportFile = undefined;
+    if (!output) return;
+    // (a temporary file is of this attempt alone; written in place, a newer attempt writes the same file)
+    const file = output.inPlace ? (this.attemptState === attempt ? output.file : undefined) : output.temporary;
+    output.temporary = undefined;
+    if (!file) return;
+    try {
+      fs.rmSync(file, { force: true });
+    } catch (err) {
+      this.logger.log('warn', `execute-sqlserver: the incomplete file ${file} could not be removed: ${err}`);
+    }
+  }
+
+  /**
+   * Runs a query whose rows go, as they arrive, to a stream that writes a file. It ends when the file is
+   * complete (and closed), and fails with the first error of the query, of the rows' stream or of the file.
+   * Nothing when the attempt was killed while the file was opened.
+   */
+  async streamToFile(
+    request: sql.Request,
+    query: string,
+    rows: NodeJS.ReadWriteStream,
+    file: string,
+    attempt = this.attemptState
+  ): Promise<Exported | undefined> {
     const exported: Exported = { firstRow: {}, rowCounter: 0 };
-    const fileStreamWriter = fs.createWriteStream(file);
+    const fileStreamWriter = await this.openExport(file, attempt);
+    if (!fileStreamWriter) return;
+    attempt.streams.push(rows as unknown as { destroy(): unknown });
     return new Promise<Exported>((resolve, reject) => {
       const fail = (err: unknown): void => {
         fileStreamWriter.destroy();
@@ -418,8 +488,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       });
       request.on('error', fail);
       rows.on('error', fail);
-      fileStreamWriter.on('error', fail);
-      fileStreamWriter.on('finish', () => resolve(exported));
+      finished(fileStreamWriter, err => (err ? fail(err) : resolve(exported)));
       request.pipe(rows);
       rows.pipe(fileStreamWriter);
       // (in stream mode its errors are emitted, and the promise is resolved)
@@ -428,18 +497,35 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   }
 
   // Query to JSON file:
-  async executeJSONFileExport(request: sql.Request, query: string, file: string): Promise<Exported> {
-    return this.streamToFile(request, query, jsonArrayStream(), file);
+  async executeJSONFileExport(
+    request: sql.Request,
+    query: string,
+    file: string,
+    attempt = this.attemptState
+  ): Promise<Exported | undefined> {
+    return this.streamToFile(request, query, jsonArrayStream(), file, attempt);
   }
 
   // Query to CSV:
-  async queryToCSV(request: sql.Request, query: string, file: string, csvOptions: any): Promise<Exported> {
-    return this.streamToFile(request, query, csv.format(csvOptions), file);
+  async queryToCSV(
+    request: sql.Request,
+    query: string,
+    file: string,
+    csvOptions: any,
+    attempt = this.attemptState
+  ): Promise<Exported | undefined> {
+    return this.streamToFile(request, query, csv.format(csvOptions), file, attempt);
   }
 
   // Query to XLSX:
-  async queryToXLSX(request: sql.Request, query: string, params: SqlServerParams): Promise<Exported> {
-    const fileStreamWriter = fs.createWriteStream(params.xlsxFileExport as string);
+  async queryToXLSX(
+    request: sql.Request,
+    query: string,
+    params: SqlServerParams,
+    attempt = this.attemptState
+  ): Promise<Exported | undefined> {
+    const fileStreamWriter = await this.openExport(params.xlsxFileExport as string, attempt);
+    if (!fileStreamWriter) return;
     const workbook = new Excel.stream.xlsx.WorkbookWriter({
       stream: fileStreamWriter,
       useStyles: true,
@@ -455,8 +541,11 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     try {
       await new Promise<void>((resolve, reject) => {
         fileStreamWriter.on('error', reject);
+        // (destroyed by a kill: nothing else is written)
+        fileStreamWriter.on('close', () => reject(new Error('the file of the export was closed')));
         request.on('error', reject);
         request.on('row', row => {
+          if (fileStreamWriter.destroyed) return;
           if (!exported.rowCounter) {
             exported.firstRow = row;
             sheet.columns = this.generateHeader(row);
@@ -467,8 +556,12 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
         request.on('done', () => resolve());
         request.query(query).catch(reject);
       });
-      // The process ends when the workbook is in the file:
+      // The process ends when the workbook is in the file, and the file is closed:
+      const closed = new Promise<void>((resolve, reject) =>
+        finished(fileStreamWriter, err => (err ? reject(err) : resolve()))
+      );
       await workbook.commit();
+      await closed;
     } catch (err) {
       fileStreamWriter.destroy();
       throw err;
@@ -516,6 +609,8 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       this._cancel(attempt);
       this._release(attempt);
     }
+    // (what an export of the attempt was writing is discarded: it does not write in the file of a retry)
+    this.discardExport(attempt);
     return super.kill(params, reason, options);
   }
 
@@ -529,6 +624,7 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     attempt.ended = true;
     this._cancel(attempt);
     this._release(attempt);
+    this.discardExport(attempt);
     attempt.endOptions.end = 'error';
     attempt.endOptions.messageLog = `execute-sqlserver: ${err}`;
     attempt.endOptions.err_output = `execute-sqlserver: ${err}`;

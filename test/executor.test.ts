@@ -35,6 +35,8 @@ interface Script {
   error?: Error;
   /** The query does not answer until the test (or a cancel) says so. */
   hang?: boolean;
+  /** A cancel does not make the query answer: a server that is slow to stop it, whose rows still arrive. */
+  slowCancel?: boolean;
   /** The pool connects by TCP to its server and port, and says "ping": what answers must say "pong". */
   viaTcp?: boolean;
 }
@@ -110,7 +112,7 @@ class FakeRequest extends EventEmitter {
 
   cancel(): void {
     this.pool.cancels++;
-    this.answer?.({ error: cancelError() });
+    if (!this.script.slowCancel) this.answer?.({ error: cancelError() });
   }
 
   // As mssql: the rows of the request as a stream (with back pressure), piped to the destination.
@@ -851,6 +853,85 @@ describe('exports to a file', () => {
     assert.match(String(proc.err_output), /Connection lost/);
     assert.equal(created[0].closes, 1);
   });
+});
+
+// An export is written to a temporary file next to its file, which takes its place when it is complete: a failed or
+// killed export leaves the file of the last good one as it was, and its streams are of its attempt.
+describe('the file of the last good export', () => {
+  const tmpDir = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-sqlserver-test-'));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    return dir;
+  };
+  const kinds = [
+    ['JSON', 'fileExport'],
+    ['CSV', 'csvFileExport'],
+    ['XLSX', 'xlsxFileExport']
+  ];
+
+  for (const [kind, param] of kinds) {
+    test(`${kind}: a query that fails in the middle leaves it as it was, and no temporary file`, async () => {
+      const dir = tmpDir();
+      const file = path.join(dir, 'rows.out');
+      fs.writeFileSync(file, 'the last good export');
+      const { state, settled } = run({ command: 'SELECT * FROM users', [param]: file }, [
+        { recordsets: [[{ id: 1 }, { id: 2 }]], error: new Error('Connection lost') }
+      ]);
+      assert.equal(await settled, 'rejected');
+      await sleep(30);
+      assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+      assert.equal(fs.readFileSync(file, 'utf8'), 'the last good export');
+      assert.deepEqual(fs.readdirSync(dir), ['rows.out']);
+    });
+
+    test(`${kind}: a new export replaces it, with its permissions, and leaves no temporary file`, async () => {
+      const dir = tmpDir();
+      const file = path.join(dir, 'rows.out');
+      fs.writeFileSync(file, 'the last export, which was longer than the new one');
+      fs.chmodSync(file, 0o640);
+      const { settled } = run({ command: 'SELECT * FROM users', [param]: file }, [{ recordsets: [[{ id: 1 }]] }]);
+      assert.equal(await settled, 'resolved');
+      assert.doesNotMatch(fs.readFileSync(file, 'latin1'), /the last export/);
+      assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+      assert.deepEqual(fs.readdirSync(dir), ['rows.out']);
+    });
+  }
+
+  for (const [kind, param] of kinds.slice(0, 2)) {
+    test(`${kind}: a killed export does not write in the file of its retry, nor remove the last good one`, async () => {
+      const dir = tmpDir();
+      const file = path.join(dir, 'rows.out');
+      fs.writeFileSync(file, 'the last good export');
+      const { executor, state, settled, created } = run(
+        { command: 'SELECT * FROM users', [param]: file },
+        // (the server is slow to stop the query of the killed attempt: its rows keep arriving)
+        [{ hang: true, slowCancel: true }, { recordsets: [[{ id: 2 }]] }],
+        { retries: 1, retry_delay: '200ms' }
+      );
+      await until(() => created[0]?.requests[0]?.query$ !== undefined);
+      const killed = created[0].requests[0];
+      killed.emit('row', { id: 1 });
+      await sleep(20);
+      await executor.killMain('timeout', { end: 'error' });
+      killed.emit('row', { id: 99 });
+      await sleep(50);
+      // (waiting for its retry: the file is the last good one, and what the killed attempt wrote is gone)
+      assert.equal(fs.readFileSync(file, 'utf8'), 'the last good export');
+      assert.deepEqual(fs.readdirSync(dir), ['rows.out']);
+
+      assert.equal(await within(settled, 3000), 'resolved');
+      assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+      const written = fs.readFileSync(file, 'utf8');
+      // The rows of the killed attempt that arrive late are not written in the file of the retry:
+      killed.emit('row', { id: 99 });
+      killed.emit('done', { rowsAffected: [] });
+      await sleep(50);
+      assert.equal(fs.readFileSync(file, 'utf8'), written);
+      assert.doesNotMatch(written, /99/);
+      assert.match(written, /2/);
+      assert.deepEqual(fs.readdirSync(dir), ['rows.out']);
+    });
+  }
 });
 
 // ssh2 gives, a few times in a thousand, an ed25519 key that it cannot parse itself: one that it can.
