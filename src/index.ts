@@ -12,7 +12,7 @@ import { Transform, finished } from 'stream';
 import type { AddressInfo, Server } from 'net';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
-import { commitFile, replacedFile, writtenPath } from './replace-file';
+import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from './replace-file';
 import type { ReplacedFile } from './replace-file';
 
 const fsp = fs.promises;
@@ -418,12 +418,14 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
    * file of its retry.
    */
   async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
-    attempt.exportFile = await replacedFile(file);
+    const exportFile = await replacedFile(file);
+    attempt.exportFile = exportFile;
     if (attempt.ended) {
       this.discardExport(attempt);
       return;
     }
-    const output = fs.createWriteStream(writtenPath(attempt.exportFile));
+    // (a kill that removes the temporary file before the stream opens it: it is not created again)
+    const output = fs.createWriteStream(writtenPath(exportFile), { flags: writtenFlags(exportFile) });
     attempt.streams.push(output);
     return output;
   }
@@ -443,7 +445,8 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
   /**
    * An export that did not end well (an error, a kill): its streams are destroyed, so that nothing else is
    * written and its file is closed, and what it wrote is removed: its temporary file, and the file that was there
-   * is left as it was. (Written in place, the file itself, which is not complete.)
+   * is left as it was. (Written in place, only a regular file that the export created: a pipe, a device or a file
+   * that was there are left.)
    */
   discardExport(attempt: Attempt): void {
     for (const one of attempt.streams.splice(0)) one.destroy();
@@ -451,13 +454,9 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
     attempt.exportFile = undefined;
     if (!output) return;
     // (a temporary file is of this attempt alone; written in place, a newer attempt writes the same file)
-    const file = output.inPlace ? (this.attemptState === attempt ? output.file : undefined) : output.temporary;
-    output.temporary = undefined;
-    if (!file) return;
-    try {
-      fs.rmSync(file, { force: true });
-    } catch (err) {
-      this.logger.log('warn', `execute-sqlserver: the incomplete file ${file} could not be removed: ${err}`);
+    const err = discardFile(output, this.attemptState === attempt);
+    if (err) {
+      this.logger.log('warn', `execute-sqlserver: the incomplete file of ${output.file} could not be removed: ${err}`);
     }
   }
 
