@@ -14,26 +14,26 @@
 
 ### Installation:
 
-Through NPM
+Through NPM. While Runnerty 4 is a prerelease, the version of the module for it is published with the tag `next`:
 
 ```bash
-npm i @runnerty/executor-sqlserver
+npm i @runnerty/executor-sqlserver@next
 ```
 
 Version 5 of this module is for Runnerty 4 (Node.js 24.15.0 or later). With Runnerty 3, install version 4: `npm i @runnerty/executor-sqlserver@4`.
 
-You can also add modules to your project with [runnerty]
+You can also add modules to your project with the CLI of [runnerty] 4:
 
 ```bash
-npx runnerty add @runnerty/executor-sqlserver
+npx runnerty@next add @runnerty/executor-sqlserver@next
 ```
 
 This command installs the module in your project, adds example configuration in your [config.json] and creates an example plan of use.
 
-If you have installed [runnerty] globally you can include the module with this command:
+If you have installed [runnerty] globally (`npm i -g runnerty@next`) you can include the module with this command:
 
 ```bash
-runnerty add @runnerty/executor-sqlserver
+runnerty add @runnerty/executor-sqlserver@next
 ```
 
 ### Configuration:
