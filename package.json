@@ -4,6 +4,12 @@
   "description": "Runnerty module: Microsoft SQL Server executor",
   "author": "Runnerty Tech",
   "license": "MIT",
+  "engines": {
+    "node": "^24.15.0 || >=26.0.0"
+  },
+  "publishConfig": {
+    "tag": "next"
+  },
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
