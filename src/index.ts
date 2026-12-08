@@ -93,6 +93,8 @@ interface Attempt {
   request?: sql.Request;
   /** The file that it is exporting, and the streams that write it: an export that is not complete yet. */
   exportFile?: ReplacedFile;
+  /** The file of its export, while it is made: a kill waits for it, to remove it. */
+  opening?: Promise<ReplacedFile>;
   streams: { destroy(): unknown }[];
 }
 
@@ -418,8 +420,16 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
    * file of its retry.
    */
   async openExport(file: string, attempt: Attempt): Promise<fs.WriteStream | undefined> {
-    const exportFile = await replacedFile(file);
-    attempt.exportFile = exportFile;
+    // (a kill waits for it: an isolated executor ends its process as soon as it ends, and its temporary file, made
+    // after that, was left)
+    const opening = replacedFile(file).then(one => (attempt.exportFile = one));
+    attempt.opening = opening;
+    let exportFile: ReplacedFile;
+    try {
+      exportFile = await opening;
+    } finally {
+      if (attempt.opening === opening) attempt.opening = undefined;
+    }
     if (attempt.ended) {
       this.discardExport(attempt);
       return;
@@ -608,8 +618,13 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       this._cancel(attempt);
       this._release(attempt);
     }
-    // (what an export of the attempt was writing is discarded: it does not write in the file of a retry)
-    this.discardExport(attempt);
+    // (what an export of the attempt was writing is discarded: it does not write in the file of a retry; a file
+    // that is being made, once it is)
+    const discard = (): void => this.discardExport(attempt);
+    if (attempt.opening) {
+      return attempt.opening.then(discard, discard).then(() => super.kill(params, reason, options));
+    }
+    discard();
     return super.kill(params, reason, options);
   }
 
