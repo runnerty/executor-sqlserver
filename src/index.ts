@@ -12,7 +12,7 @@ import { Transform, finished } from 'stream';
 import type { AddressInfo, Server } from 'net';
 import { Executor, LITERAL_VALUES } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
-import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from './replace-file';
+import { commitFile, discardFile, discardWhenCommitted, replacedFile, writtenFlags, writtenPath } from './replace-file';
 import type { ReplacedFile } from './replace-file';
 
 const fsp = fs.promises;
@@ -619,13 +619,32 @@ class sqlServerExecutor extends Executor<SqlServerParams> {
       this._release(attempt);
     }
     // (what an export of the attempt was writing is discarded: it does not write in the file of a retry; a file
-    // that is being made, once it is)
-    const discard = (): void => this.discardExport(attempt);
-    if (attempt.opening) {
-      return attempt.opening.then(discard, discard).then(() => super.kill(params, reason, options));
-    }
-    discard();
-    return super.kill(params, reason, options);
+    // that is being made, once it is; a copy over the file that has started, once it ends)
+    const discard = async (): Promise<EndOptions | undefined> => {
+      const ending = await this.waitForCommit(attempt, reason, options);
+      this.discardExport(attempt);
+      return ending;
+    };
+    const discarded = attempt.opening ? attempt.opening.then(discard, discard) : discard();
+    return discarded.then(ending => super.kill(params, reason, ending));
+  }
+
+  /**
+   * For a kill: a copy of the export over its file that has started (see commitFile) is not stopped, and the kill
+   * waits for it: an isolated executor ends its process as soon as the kill ends, which left the file cut and the
+   * temporary file, with the complete one, with nothing naming it. Gives the options of the end of the kill, with
+   * the error of a copy that cut the file (it names the complete one).
+   */
+  async waitForCommit(attempt: Attempt, reason: unknown, options?: EndOptions): Promise<EndOptions | undefined> {
+    const output = attempt.exportFile;
+    if (!output?.copying) return options;
+    const warn = (message: string): void => {
+      this.logger.log('warn', `execute-sqlserver: killed: ${message}`);
+    };
+    await discardWhenCommitted(output, warn);
+    if (!output.cut) return options;
+    warn(output.cut.message);
+    return { ...options, err_output: `${this.processId} - killed: ${reason}. ${output.cut.message}` };
   }
 
   /**

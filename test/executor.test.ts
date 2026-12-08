@@ -658,6 +658,58 @@ describe('errors', () => {
     assert.equal(fs.readFileSync(file, 'utf8'), 'the last good export');
   });
 
+  // An isolated executor ends its process as soon as the kill ends: a kill while the export was being written over
+  // its file (a file of another user, or one that cannot be replaced: another file system, a file mounted alone in a
+  // container) left the file cut, and the temporary file, with the complete one, with nothing naming it.
+  test('a kill while the export is written over its file ends the process when the copy has ended', async () => {
+    const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-sqlserver-copy-')));
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const file = path.join(dir, 'rows.csv');
+    fs.writeFileSync(file, 'the last good export');
+    const rename = fs.promises.rename;
+    const open = fs.promises.open;
+    cleanups.push(() => {
+      fs.promises.rename = rename;
+      fs.promises.open = open;
+    });
+    // (the temporary file cannot take its place, and it is copied over it slowly: the kill comes in the middle)
+    fs.promises.rename = (async (from: fs.PathLike, to: fs.PathLike) => {
+      if (String(to) === file) throw Object.assign(new Error('EXDEV: cross-device link'), { code: 'EXDEV' });
+      return rename(from, to);
+    }) as typeof rename;
+    let killed: Promise<void> | undefined;
+    // (the kill of the process, once it is running)
+    const kill: { main?: () => Promise<void> } = {};
+    fs.promises.open = (async (target: fs.PathLike, flags?: string | number, mode?: fs.Mode) => {
+      const handle = await open(target, flags, mode);
+      if (String(target) === file && flags === 'r+') {
+        const write = handle.write.bind(handle) as any;
+        (handle as any).write = async (buffer: Buffer, offset: number, length: number, position: number) => {
+          killed ??= kill.main?.();
+          await sleep(5);
+          return write(buffer, offset, Math.min(length, 100), position);
+        };
+      }
+      return handle;
+    }) as typeof open;
+    const rows = Array.from({ length: 200 }, (_, id) => ({ id }));
+    // (what an isolated executor leaves: the file when the process ends)
+    let atTheEnd: string[] = [];
+    const ended = async (): Promise<void> => {
+      atTheEnd = [fs.readFileSync(file, 'utf8'), ...fs.readdirSync(dir)];
+    };
+    const ran = run({ command: 'SELECT id FROM t', csvFileExport: file }, [{ recordsets: [rows] }], {
+      end: ended,
+      error: ended
+    });
+    kill.main = () => ran.executor.killMain('timeout', { end: 'error' });
+    assert.equal(await ran.settled, 'rejected');
+    await killed;
+    const csv = fs.readFileSync(file, 'utf8');
+    assert.equal(csv.split('\n').length, rows.length + 1);
+    assert.deepEqual(atTheEnd, [csv, 'rows.csv']);
+  });
+
   test('a process killed while it connects closes its pool when it has connected', async () => {
     const { executor, state, settled, created } = run({ command: 'SELECT 1' }, [{ recordsets: [[{ one: 1 }]] }]);
     await until(() => created[0]?.connecting);
