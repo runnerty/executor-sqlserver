@@ -16,14 +16,19 @@ export interface ReplacedFile {
   /** It is written in `file` itself, as it comes: there was no temporary file. */
   inPlace: boolean;
   /**
-   * Written in place, there was no file: the write creates it (through a link that points to nothing, or in a
+   * Written in place, there was no file: this write created it (through a link that points to nothing, or in a
    * folder where the temporary file could not be made). It is the only file written in place that is removed when
-   * the write does not end well (see discardFile).
+   * the write does not end well (see discardFile), and only while it is that file (`dev` and `ino`): one that another
+   * process created meanwhile, or put in its place, is not of this write.
    */
   created?: boolean;
+  /** The device and the inode of the file that this write created (see created). */
+  dev?: bigint;
+  ino?: bigint;
   /**
-   * The file is of another user, whom the temporary file cannot be given to: it is written over the file when it
-   * is complete, instead of taking its place, so the file keeps its owner, its group and its permissions.
+   * The file is of another user, whom the temporary file cannot be given to, or it has other names (hard links):
+   * it is written over the file when it is complete, instead of taking its place, so the file keeps its owner, its
+   * group and its permissions, and every name of it has the new content.
    */
   overwrite?: boolean;
   /**
@@ -31,6 +36,13 @@ export interface ReplacedFile {
    * complete, the file is cut, and the temporary file is the only complete copy. It is not removed then.
    */
   copying?: boolean;
+  /** The commit of the file that is in progress, or the last one (see commitFile): a kill waits for its copy. */
+  committing?: Promise<void>;
+  /**
+   * The error of a copy over the file that failed once it had started to write: the file is cut, and the error
+   * names the temporary file that is left, with the complete one.
+   */
+  cut?: Error;
   /** The permissions, owner and group of the file that is replaced. */
   mode?: number;
   uid?: number;
@@ -50,6 +62,44 @@ const codeOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoExcepti
 // The paths of a descriptor of the process: /dev/stdin, /dev/stdout, /dev/stderr, /dev/fd/<n> and /proc/<pid>/fd/<n>
 // (/proc/self/fd/<n> too). Not anything else in /dev: a regular file in /dev/shm is replaced as any other one.
 const DESCRIPTOR = /^\/dev\/(std(in|out|err)$|fd\/)|^\/proc\/[^/]+\/fd\//;
+
+/** The path that a link points to, through every link (itself if it is not one): where writing it writes. */
+async function finalPath(target: string): Promise<string> {
+  let current = target;
+  for (let hop = 0; hop < 40; hop++) {
+    const link = await fs.promises.readlink(current).catch(() => undefined);
+    if (link === undefined) break;
+    current = path.resolve(path.dirname(current), link);
+  }
+  return current;
+}
+
+/**
+ * Creates `file` (through the links it is, where they point to), with `wx`: undefined if it is there, or if it
+ * cannot be created (the write that follows says why). Whether a write creates a file is known by its creation
+ * itself, not by what was there before: another process can create it meanwhile, and it is not of this write.
+ * Gives the device and the inode of the file created.
+ */
+async function createFile(file: string, mode?: number): Promise<fs.BigIntStats | undefined> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(await finalPath(file), 'wx', mode);
+  } catch {
+    return undefined;
+  }
+  try {
+    return await handle.stat({ bigint: true });
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+/** The file that a write in place has created (see createFile). */
+function setCreated(output: ReplacedFile, stat: fs.BigIntStats | undefined): void {
+  output.created = !!stat;
+  output.dev = stat?.dev;
+  output.ino = stat?.ino;
+}
 
 /**
  * A descriptor of the process, or a link that goes through one (/dev/stdout, /dev/fd/1, /proc/self/fd/1): it can
@@ -91,8 +141,8 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
       (err: unknown) => (codeOf(err) === 'ENOENT' ? undefined : err)
     );
     if (there !== undefined) {
-      // (a link to nothing: writing it creates the file it points to)
-      output.created = there instanceof fs.Stats && there.isSymbolicLink();
+      // (a link to nothing: writing it creates the file it points to, which is created here)
+      if (there instanceof fs.Stats && there.isSymbolicLink()) setCreated(output, await createFile(target));
       return output;
     }
   }
@@ -107,7 +157,8 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
     await fs.promises.writeFile(temporary, '', { flag: 'wx', mode: output.mode });
   } catch (err) {
     if (!WRITE_IN_PLACE.includes(codeOf(err) as string)) throw err;
-    output.created = !stat;
+    // (there was no file: it is created here, unless another process has created it meanwhile)
+    if (!stat) setCreated(output, await createFile(output.file));
     return output;
   }
   output.temporary = temporary;
@@ -131,6 +182,9 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
       await fs.promises.chown(temporary, -1, output.gid as number).catch(() => {});
       if (output.uid !== process.getuid?.()) output.overwrite = true;
     }
+    // A file with other names (hard links) is written over: the temporary file would take the place of one of
+    // them, and the others would keep the old content.
+    if ((stat as fs.Stats).nlink > 1) output.overwrite = true;
   }
   return output;
 }
@@ -152,9 +206,16 @@ export function writtenFlags(output: ReplacedFile): string {
  * The file is complete: the temporary file takes the place of the file. When it cannot (another file system, a
  * file in use), or when the file is of another user (`overwrite`), it is copied over the file, and removed. A copy
  * is not whole or nothing: when it fails, or the process ends, after it has started to write, the file is cut and
- * the temporary file is left, with the complete file (the error names it). The signal stops it only before that.
+ * the temporary file is left, with the complete file (the error names it). The signal stops it only before that;
+ * a kill waits for a copy that has started (see discardWhenCommitted).
  */
-export async function commitFile(output: ReplacedFile, signal?: AbortSignal): Promise<void> {
+export function commitFile(output: ReplacedFile, signal?: AbortSignal): Promise<void> {
+  const committing = commit(output, signal);
+  output.committing = committing;
+  return committing;
+}
+
+async function commit(output: ReplacedFile, signal?: AbortSignal): Promise<void> {
   const temporary = output.temporary;
   if (!temporary) return;
   try {
@@ -227,10 +288,11 @@ async function copyOver(output: ReplacedFile, signal?: AbortSignal): Promise<boo
     // The file is cut: the temporary file is the complete one, and it is left.
     output.temporary = undefined;
     const message = err instanceof Error ? err.message : String(err);
-    throw Object.assign(
+    output.cut = Object.assign(
       new Error(`${output.file} was cut while it was written (${message}): the complete file is ${temporary}`),
       { code: codeOf(err), cause: err }
     );
+    throw output.cut;
   } finally {
     await target?.close().catch(() => {});
     await source.close().catch(() => {});
@@ -259,8 +321,9 @@ async function checkSpace(file: string, growth: number): Promise<void> {
 /**
  * What was written of a file that is not complete (an error, a kill) is removed, at once: an isolated executor
  * ends its process as soon as it ends. Its temporary file; or, written in place, the file that the write created,
- * if it is a regular file (a pipe, a device or a file that was there are left). `inPlace` false: not that one
- * either (a retry writes it now). A temporary file that is being written over the file is left (see commitFile).
+ * if it is a regular file and still the one that it created (a pipe, a device, a file that was there or one that
+ * another process put there are left). `inPlace` false: not that one either (a retry writes it now). A temporary
+ * file that is being written over the file is left (see commitFile, and discardWhenCommitted for a kill).
  * It never fails: it gives the error of the removal, or the one that says that the temporary file is left.
  */
 export function discardFile(output: ReplacedFile, inPlace = true): Error | undefined {
@@ -275,7 +338,8 @@ export function discardFile(output: ReplacedFile, inPlace = true): Error | undef
     output.created = false;
     try {
       const created = fs.realpathSync(output.file);
-      if (fs.lstatSync(created).isFile()) file = created;
+      const stat = fs.lstatSync(created, { bigint: true });
+      if (stat.isFile() && stat.dev === output.dev && stat.ino === output.ino) file = created;
     } catch {
       // (nothing was created)
     }
@@ -286,4 +350,57 @@ export function discardFile(output: ReplacedFile, inPlace = true): Error | undef
   } catch (err) {
     return err as Error;
   }
+}
+
+/**
+ * discardFile for a kill. A copy over the file that has started (see commitFile) is not stopped, and it is waited
+ * for: an isolated executor ends its process as soon as the kill ends, which left the file cut and the temporary
+ * file, with the complete one, unnamed. What has not started to be written over the file is discarded at once. `warn`
+ * is told, before the wait, which file is being written over and which one is the complete one (if the process is
+ * ended before the copy, by force, that is what says it). It never fails: it gives the error of discardFile, or the
+ * one of the copy that failed and cut the file (`cut`, which names the complete file).
+ */
+export async function discardWhenCommitted(
+  output: ReplacedFile,
+  warn?: (message: string) => void
+): Promise<Error | undefined> {
+  const err = discardFile(output);
+  if (!output.copying) return err;
+  warn?.(`it waits for the copy: ${err?.message}`);
+  await output.committing?.catch(() => {});
+  return output.cut;
+}
+
+/**
+ * Opens a file that is written in place with the flags that the plan gives (they append to it, "a", or they do
+ * not replace it, "x"), and says whether this open created it: with "x", by the open itself; with "a", by creating
+ * it first with "x". (Whether the file was there before is not enough: another process can create it meanwhile,
+ * and it is not of this write, nor removed when the write fails.) Fails as the open fails ("x" and a file that is
+ * there: EEXIST).
+ */
+export async function openInPlace(
+  file: string,
+  flags: string,
+  mode?: number
+): Promise<{ output: ReplacedFile; handle: fs.promises.FileHandle }> {
+  const output: ReplacedFile = { file, inPlace: true };
+  const exclusive = flags.includes('x');
+  setCreated(output, exclusive ? undefined : await createFile(file, mode));
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(file, flags, mode);
+  } catch (err) {
+    // (the file that it created for it is not left)
+    discardFile(output);
+    throw err;
+  }
+  if (exclusive) {
+    try {
+      setCreated(output, await handle.stat({ bigint: true }));
+    } catch (err) {
+      await handle.close().catch(() => {});
+      throw err;
+    }
+  }
+  return { output, handle };
 }

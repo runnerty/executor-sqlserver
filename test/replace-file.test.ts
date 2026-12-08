@@ -7,7 +7,15 @@ import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from '../src/replace-file';
+import {
+  commitFile,
+  discardFile,
+  discardWhenCommitted,
+  openInPlace,
+  replacedFile,
+  writtenFlags,
+  writtenPath
+} from '../src/replace-file';
 
 const posix = process.platform !== 'win32';
 const isWritable = (dir: string): boolean => {
@@ -427,6 +435,156 @@ describe('replace-file', () => {
     assert.ok(said.includes(left[0]), said);
     assert.equal(fs.readFileSync(path.join(dir, left[0]), 'utf8'), 'n'.repeat(60));
     assert.equal(fs.readFileSync(file, 'utf8'), 'n'.repeat(10) + 'o'.repeat(90));
+  });
+
+  // The kill of an isolated executor ended its process while the copy over the file was being made: the file was
+  // left cut, and the temporary file, with the complete one, was left with nothing naming it.
+  test('a kill waits for a copy over the file that has started: then the file is complete', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'shared.csv');
+    fs.writeFileSync(file, 'o'.repeat(100));
+    asAnotherUser(file);
+    const output = await replacedFile(file);
+    const temporary = writtenPath(output);
+    fs.writeFileSync(temporary, 'n'.repeat(60), { flag: writtenFlags(output) });
+    const warned: string[] = [];
+    let killed: Promise<string> | undefined;
+    writesOf(file, async (write, buffer, offset, length, position) => {
+      const written = await write(buffer, offset, Math.min(length, 10), position);
+      // (as an isolated executor: what the file has when the kill ends is what is left)
+      killed ??= discardWhenCommitted(output, message => warned.push(message)).then(err => {
+        assert.equal(err, undefined);
+        return fs.readFileSync(file, 'utf8');
+      });
+      return written;
+    });
+    await commitFile(output);
+    assert.equal(await killed, 'n'.repeat(60));
+    assert.equal(warned.length, 1);
+    assert.ok(warned[0].includes(temporary), warned[0]);
+    assert.deepEqual(fs.readdirSync(dir), ['shared.csv']);
+  });
+
+  test('a kill whose copy fails after it: it gives the error that names the complete file', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'shared.csv');
+    fs.writeFileSync(file, 'o'.repeat(100));
+    asAnotherUser(file);
+    const output = await replacedFile(file);
+    const temporary = writtenPath(output);
+    fs.writeFileSync(temporary, 'n'.repeat(60), { flag: writtenFlags(output) });
+    let killed: Promise<Error | undefined> | undefined;
+    writesOf(file, async (write, buffer, offset, length, position) => {
+      if (killed) throw Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+      const written = await write(buffer, offset, Math.min(length, 10), position);
+      killed = discardWhenCommitted(output);
+      return written;
+    });
+    await assert.rejects(commitFile(output), { code: 'EIO' });
+    const err = await killed;
+    assert.equal(err, output.cut);
+    assert.ok(err?.message.includes(temporary), err?.message);
+    assert.equal(fs.readFileSync(temporary, 'utf8'), 'n'.repeat(60));
+  });
+
+  // (mysql, sqlserver and ftp commit without a signal: their kill stops a copy that has not started)
+  test('a kill before the copy over the file has started stops it, without a signal too', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'shared.csv');
+    fs.writeFileSync(file, 'old');
+    asAnotherUser(file);
+    const output = await replacedFile(file);
+    fs.writeFileSync(writtenPath(output), 'new', { flag: writtenFlags(output) });
+    const committing = commitFile(output);
+    assert.equal(await discardWhenCommitted(output), undefined);
+    await assert.rejects(committing);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'old');
+    assert.deepEqual(fs.readdirSync(dir), ['shared.csv']);
+  });
+
+  // The temporary file took the place of one name of the file: the others kept the old content (3.x wrote into
+  // the file, and every name had the new one).
+  test('a file with other names (hard links) is written over: every name has the new content', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'out.csv');
+    const other = path.join(dir, 'other.csv');
+    fs.writeFileSync(file, 'old rows, longer than the new ones');
+    fs.linkSync(file, other);
+    const before = fs.statSync(file);
+    const output = await replacedFile(file);
+    assert.equal(output.overwrite, true);
+    fs.writeFileSync(writtenPath(output), 'new rows', { flag: writtenFlags(output) });
+    await commitFile(output);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'new rows');
+    assert.equal(fs.readFileSync(other, 'utf8'), 'new rows');
+    assert.equal(fs.statSync(file).ino, before.ino);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['other.csv', 'out.csv']);
+  });
+
+  // Whether the write created the file was known by its absence before: a file that another process created
+  // meanwhile was removed when the write failed.
+  test('written in place, a file that another process creates meanwhile is not removed', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'x'.repeat(245) + '.csv');
+    fs.promises.open = (async (target: fs.PathLike, flags?: string | number, mode?: fs.Mode) => {
+      // (the other process creates it right before)
+      if (String(target) === file && flags === 'wx') fs.writeFileSync(file, 'theirs');
+      return open(target, flags, mode);
+    }) as typeof fs.promises.open;
+    const output = await replacedFile(file);
+    assert.deepEqual([output.inPlace, !!output.created], [true, false]);
+    assert.equal(discardFile(output), undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'theirs');
+  });
+
+  test('written in place, a file that another process puts in the place of the one created is not removed', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'x'.repeat(245) + '.csv');
+    const output = await replacedFile(file);
+    assert.equal(output.created, true);
+    fs.writeFileSync(path.join(dir, 'theirs'), 'theirs');
+    fs.renameSync(path.join(dir, 'theirs'), file);
+    assert.equal(discardFile(output), undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'theirs');
+  });
+
+  // An ftp GET with "wx" that found the file there (EEXIST) removed it: the file of the GET that had created it.
+  test('openInPlace with "x": a file that is there is not opened, nor removed', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'get.bin');
+    fs.writeFileSync(file, 'theirs');
+    await assert.rejects(openInPlace(file, 'wx'), { code: 'EEXIST' });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'theirs');
+  });
+
+  test('openInPlace with "x": the file that it creates is removed when the write fails', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'get.bin');
+    const { output, handle } = await openInPlace(file, 'wx');
+    await handle.write('half');
+    await handle.close();
+    assert.equal(output.created, true);
+    assert.equal(discardFile(output), undefined);
+    assert.deepEqual(fs.readdirSync(dir), []);
+  });
+
+  test('openInPlace with "a": it appends to a file that is there, which is left; one that it creates is not', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'get.log');
+    fs.writeFileSync(file, 'there;');
+    const there = await openInPlace(file, 'a');
+    await there.handle.write('more');
+    await there.handle.close();
+    assert.equal(!!there.output.created, false);
+    assert.equal(discardFile(there.output), undefined);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'there;more');
+    const other = path.join(dir, 'new.log');
+    const created = await openInPlace(other, 'a');
+    await created.handle.write('half');
+    await created.handle.close();
+    assert.equal(created.output.created, true);
+    discardFile(created.output);
+    assert.deepEqual(fs.readdirSync(dir), ['get.log']);
   });
 
   // Anything in /dev was written in place: a regular file in /dev/shm was not replaced whole, and a new one that
