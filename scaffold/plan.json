@@ -42,7 +42,7 @@
           "depends_process": ["SIMPLE_QUERY"],
           "exec": {
             "id": "sqlserver_default",
-            "command_file": "./sql/test.sql"
+            "command_file": "./sql/sqlserver_test.sql"
           }
         },
         {
@@ -52,7 +52,7 @@
           "exec": {
             "id": "sqlserver_default",
             "command": "select s.name as schema_name, s.schema_id, u.name as schema_owner from sys.schemas s inner join sys.sysusers u on u.uid = s.principal_id;",
-            "xlsxFileExport": "./my_excel.xlsx"
+            "xlsxFileExport": "./sqlserver_sample.xlsx"
           }
         },
         {
@@ -62,7 +62,7 @@
           "exec": {
             "id": "sqlserver_default",
             "command": "select s.name as schema_name, s.schema_id, u.name as schema_owner from sys.schemas s inner join sys.sysusers u on u.uid = s.principal_id;",
-            "csvFileExport": "./my_csv.csv"
+            "csvFileExport": "./sqlserver_sample.csv"
           }
         },
         {
@@ -72,7 +72,7 @@
           "exec": {
             "id": "sqlserver_default",
             "command": "select s.name as schema_name, s.schema_id, u.name as schema_owner from sys.schemas s inner join sys.sysusers u on u.uid = s.principal_id;",
-            "fileExport": "./my_json.json"
+            "fileExport": "./sqlserver_sample.json"
           }
         }
       ]
