@@ -660,6 +660,71 @@ describe('replace-file', () => {
     }
   );
 
+  // The permissions asked for a new file (a key that only its owner reads) were not given to its temporary file,
+  // created with the default ones and opened again: the file was left with those (0644).
+  test(
+    'a new file is created with the permissions asked for it, and so is its temporary file',
+    { skip: !posix },
+    async () => {
+      const dir = tmpDir();
+      // (what the umask takes out of the permissions of a file that is created)
+      const probe = path.join(dir, 'probe');
+      fs.writeFileSync(probe, '', { mode: 0o777 });
+      const umask = ~fs.statSync(probe).mode & 0o777;
+      fs.rmSync(probe);
+      for (const mode of [0o600, 0o640, 0o666, 0o400, 0o440, 0o200]) {
+        const file = path.join(dir, `key-${mode.toString(8)}`);
+        const output = await replacedFile(file, mode);
+        assert.equal(output.inPlace, false);
+        // (while it is written, its owner reads and writes it: the others, what they will)
+        assert.equal(fs.statSync(writtenPath(output)).mode & 0o777, (mode | 0o600) & ~umask);
+        fs.writeFileSync(writtenPath(output), 'secret', { flag: writtenFlags(output) });
+        await commitFile(output);
+        assert.equal(fs.statSync(file).mode & 0o777, mode & ~umask, mode.toString(8));
+        fs.chmodSync(file, 0o600);
+        assert.equal(fs.readFileSync(file, 'utf8'), 'secret');
+        fs.rmSync(file);
+      }
+      assert.deepEqual(fs.readdirSync(dir), []);
+    }
+  );
+
+  test('a file that is there keeps its permissions, whatever the ones asked for a new one', async () => {
+    const dir = tmpDir();
+    const file = path.join(dir, 'there.txt');
+    fs.writeFileSync(file, 'old');
+    fs.chmodSync(file, 0o640);
+    const output = await replacedFile(file, 0o600);
+    assert.equal(output.exactMode, undefined);
+    fs.writeFileSync(writtenPath(output), 'new', { flag: writtenFlags(output) });
+    await commitFile(output);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'new');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+  });
+
+  // (it is opened again to be written: its owner can write it, whatever the permissions asked for it)
+  test(
+    'a new file created in place has the permissions asked for it, and its owner can write it',
+    { skip: !posix },
+    async () => {
+      const dir = tmpDir();
+      for (const [mode, created] of [
+        [0o600, 0o600],
+        [0o400, 0o600]
+      ]) {
+        const link = path.join(dir, `link-${mode.toString(8)}`);
+        const file = path.join(dir, `file-${mode.toString(8)}`);
+        fs.symlinkSync(file, link);
+        const output = await replacedFile(link, mode);
+        assert.deepEqual([output.inPlace, output.created], [true, true]);
+        fs.writeFileSync(writtenPath(output), 'secret', { flag: writtenFlags(output) });
+        await commitFile(output);
+        assert.equal(fs.statSync(file).mode & 0o777, created);
+        assert.equal(fs.readFileSync(file, 'utf8'), 'secret');
+      }
+    }
+  );
+
   // Whether the write created the file was known by its absence before: a file that another process created
   // meanwhile was removed when the write failed.
   test('written in place, a file that another process creates meanwhile is not removed', async () => {

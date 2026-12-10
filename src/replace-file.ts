@@ -47,6 +47,11 @@ export interface ReplacedFile {
   mode?: number;
   uid?: number;
   gid?: number;
+  /**
+   * The permissions that the temporary file is given right before it takes the place of the file, when it is
+   * written with others, which let its owner read and write it (see writtenMode and replacedFile).
+   */
+  exactMode?: number;
 }
 
 // The errors of a rename that cannot replace the file, but that writing in it can: another file system
@@ -66,7 +71,7 @@ const codeOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoExcepti
  * that its owner can write and not read (0200, which 3.x opened to be written only) it could not be opened. Nothing
  * is added for a file that its owner cannot write (0400, 0444): its temporary file cannot be opened to be written,
  * and the file is not replaced (3.x did not write it either). The exact permissions are given back right before
- * the temporary file takes the place of the file (see commit).
+ * the temporary file takes the place of the file (`exactMode`, see commit).
  */
 const writtenMode = (mode: number): number => mode | ((mode & 0o200) << 1);
 
@@ -134,9 +139,15 @@ async function isDescriptor(target: string): Promise<boolean> {
  * (/dev/stdout, also when it is a file), a link that cannot be followed (one that points to nothing: the file it
  * points to is created), and a file whose temporary file cannot be created (a folder that cannot be written, with a
  * file that can).
+ * `mode`: the permissions of the file when there is none and this write creates it, as the mode with which a file
+ * is opened (the umask takes out of it; a file that is there keeps its own). The temporary file is created with
+ * them, so that what is written is never in a file that others can read: also with what lets its owner read and
+ * write it, which is taken out at the end (`exactMode`: 0400, for a key). A file that is created in place is opened
+ * again to be written: its owner can write it, whatever they say.
  */
-export async function replacedFile(target: string): Promise<ReplacedFile> {
+export async function replacedFile(target: string, mode?: number): Promise<ReplacedFile> {
   const output: ReplacedFile = { file: target, inPlace: true };
+  const inPlaceMode = mode === undefined ? undefined : mode | 0o200;
   if (await isDescriptor(target)) return output;
   let stat: fs.Stats | undefined;
   try {
@@ -153,7 +164,9 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
     );
     if (there !== undefined) {
       // (a link to nothing: writing it creates the file it points to, which is created here)
-      if (there instanceof fs.Stats && there.isSymbolicLink()) setCreated(output, await createFile(target));
+      if (there instanceof fs.Stats && there.isSymbolicLink()) {
+        setCreated(output, await createFile(target, inPlaceMode));
+      }
       return output;
     }
   }
@@ -164,17 +177,28 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
     output.gid = stat.gid;
   }
   const temporary = `${output.file}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+  const written = output.mode !== undefined ? writtenMode(output.mode) : mode === undefined ? undefined : mode | 0o600;
   try {
-    const mode = output.mode === undefined ? undefined : writtenMode(output.mode);
-    await fs.promises.writeFile(temporary, '', { flag: 'wx', mode });
+    await fs.promises.writeFile(temporary, '', { flag: 'wx', mode: written });
   } catch (err) {
     if (!WRITE_IN_PLACE.includes(codeOf(err) as string)) throw err;
     // (there was no file: it is created here, unless another process has created it meanwhile)
-    if (!stat) setCreated(output, await createFile(output.file));
+    if (!stat) setCreated(output, await createFile(output.file, inPlaceMode));
     return output;
   }
   output.temporary = temporary;
   output.inPlace = false;
+  if (output.mode === undefined && mode !== undefined && written !== mode) {
+    // The permissions of the new file, which do not let its owner read and write it: the ones that the temporary
+    // file has been created with (the umask has taken out of them), without what was added to write it.
+    try {
+      const created = (await fs.promises.stat(temporary)).mode & 0o7777;
+      output.exactMode = created & ~(0o600 & ~mode);
+    } catch (err) {
+      await fs.promises.rm(temporary, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
   if (output.mode !== undefined) {
     // The new file has the permissions of the one it replaces: the mode given when a file is created loses what
     // the umask takes out, and its owner is the user of Runnerty.
@@ -184,6 +208,7 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
       await fs.promises.rm(temporary, { force: true }).catch(() => {});
       throw err;
     }
+    if (writtenMode(output.mode) !== output.mode) output.exactMode = output.mode;
     try {
       await fs.promises.chown(temporary, output.uid as number, output.gid as number);
     } catch {
@@ -232,11 +257,11 @@ async function commit(output: ReplacedFile, signal?: AbortSignal): Promise<void>
   if (!temporary) return;
   try {
     if (output.overwrite && (await copyOver(output, signal))) return;
-    // The file that takes the place has the exact permissions of the one it replaces, from the first moment: the
-    // ones that the temporary file was written with (see writtenMode) are taken out right before.
-    const mode = output.mode;
-    const exact = mode !== undefined && writtenMode(mode) !== mode;
-    if (exact) await fs.promises.chmod(temporary, mode);
+    // The file that takes the place has its exact permissions from the first moment: what the temporary file was
+    // written with and they do not have (see writtenMode) is taken out right before. (A file system that does not
+    // take them leaves the ones it has, which differ only in what its owner can do.)
+    const exact = output.exactMode;
+    if (exact !== undefined) await fs.promises.chmod(temporary, exact).catch(() => {});
     try {
       await fs.promises.rename(temporary, output.file);
       output.temporary = undefined;
@@ -244,7 +269,7 @@ async function commit(output: ReplacedFile, signal?: AbortSignal): Promise<void>
     } catch (err) {
       if (!CANNOT_REPLACE.includes(codeOf(err) as string)) throw err;
       // (the temporary file is read to be written over the file)
-      if (exact) await fs.promises.chmod(temporary, writtenMode(mode));
+      if (exact !== undefined) await fs.promises.chmod(temporary, exact | 0o600).catch(() => {});
       // (a file that cannot be written either: the error of the rename)
       if (!(await copyOver(output, signal))) throw err;
     }
