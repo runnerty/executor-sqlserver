@@ -1,6 +1,6 @@
 # @runnerty/executor-sqlserver changelog
 
-## 5.0.0-alpha.0 (unreleased)
+## 5.0.0-alpha.0 (10/12/2026)
 
 Version for Runnerty 4. It is 5.0.0, and not 4.0.0, because 4.0.0 of this module was already published (for Runnerty 3, on `@runnerty/module-core` 3). With Runnerty 3, keep using 4.0.0.
 
