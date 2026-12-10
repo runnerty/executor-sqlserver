@@ -1422,9 +1422,9 @@ describe('ssh tunnel', () => {
       assert.equal(created[0].config.server, '127.0.0.1');
       return created[0].config.options?.serverName;
     };
-    assert.equal(await serverName('db.mydomain.com'), 'db.mydomain.com');
+    assert.equal(await serverName('db.example.com'), 'db.example.com');
     // (the one of the plan is kept)
-    assert.equal(await serverName('db.mydomain.com', { serverName: 'sql.mydomain.com' }), 'sql.mydomain.com');
+    assert.equal(await serverName('db.example.com', { serverName: 'sql.example.com' }), 'sql.example.com');
     // (an IP address is not a name that TLS can send: the certificate is validated against the tunnel's)
     assert.equal(await serverName('10.0.0.12'), undefined);
 
@@ -1434,7 +1434,7 @@ describe('ssh tunnel', () => {
       [{ recordsets: [] }],
       {},
       {
-        config: { server: 'db.mydomain.com', options: { encrypt: true } }
+        config: { server: 'db.example.com', options: { encrypt: true } }
       }
     );
     assert.equal(await settled, 'resolved');
