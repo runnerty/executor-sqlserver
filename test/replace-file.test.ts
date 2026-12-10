@@ -521,6 +521,145 @@ describe('replace-file', () => {
     assert.deepEqual(fs.readdirSync(dir).sort(), ['other.csv', 'out.csv']);
   });
 
+  // The temporary file took the permissions of the file and was opened to be read and written: a file that its
+  // owner can write and not read (which 3.x opened to be written only) failed with EACCES, on the temporary file.
+  test(
+    'a file that its owner can write and not read is replaced, with its exact permissions',
+    { skip: !posix },
+    async () => {
+      for (const mode of [0o200, 0o220, 0o222]) {
+        const dir = tmpDir();
+        const file = path.join(dir, 'drop.csv');
+        fs.writeFileSync(file, 'old');
+        fs.chmodSync(file, mode);
+        const before = fs.statSync(file);
+        // (the permissions that the file has when it takes the place: never more than the ones it replaces)
+        let renamed: number | undefined;
+        fs.promises.rename = (async (from: fs.PathLike, to: fs.PathLike) => {
+          renamed = fs.statSync(from).mode & 0o7777;
+          return rename(from, to);
+        }) as typeof fs.promises.rename;
+        const output = await replacedFile(file);
+        assert.equal(output.inPlace, false);
+        // (while it is written, nobody but its owner can do more than with the file)
+        assert.equal(fs.statSync(writtenPath(output)).mode & 0o7777, mode | 0o400);
+        const handle = await open(writtenPath(output), writtenFlags(output));
+        await handle.writeFile('new');
+        await handle.close();
+        await commitFile(output);
+        const after = fs.statSync(file);
+        assert.equal(renamed, mode);
+        assert.equal(after.mode & 0o7777, mode);
+        assert.notEqual(after.ino, before.ino);
+        fs.chmodSync(file, 0o600);
+        assert.equal(fs.readFileSync(file, 'utf8'), 'new');
+        assert.deepEqual(fs.readdirSync(dir), ['drop.csv']);
+      }
+    }
+  );
+
+  // (the copy over the file opened it to be read and written, and read a temporary file that could not be read)
+  test(
+    'a file that its owner can write and not read, with other names: every name has the new content',
+    { skip: !posix },
+    async () => {
+      const dir = tmpDir();
+      const file = path.join(dir, 'drop.csv');
+      const other = path.join(dir, 'other.csv');
+      fs.writeFileSync(file, 'old rows, longer than the new ones');
+      fs.linkSync(file, other);
+      fs.chmodSync(file, 0o200);
+      const before = fs.statSync(file);
+      const output = await replacedFile(file);
+      assert.equal(output.overwrite, true);
+      fs.writeFileSync(writtenPath(output), 'new rows', { flag: writtenFlags(output) });
+      await commitFile(output);
+      const after = fs.statSync(file);
+      assert.deepEqual([after.ino, after.nlink, after.mode & 0o7777], [before.ino, 2, 0o200]);
+      fs.chmodSync(file, 0o600);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'new rows');
+      assert.equal(fs.readFileSync(other, 'utf8'), 'new rows');
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['drop.csv', 'other.csv']);
+    }
+  );
+
+  // (a file mounted alone in a container: the temporary file has the exact permissions already when the rename
+  // fails, and it has to be read)
+  test(
+    'a file that its owner can write and not read, and cannot be replaced, is written over',
+    { skip: !posix },
+    async () => {
+      const dir = tmpDir();
+      const file = path.join(dir, 'mounted.csv');
+      fs.writeFileSync(file, 'old rows, longer than the new ones');
+      fs.chmodSync(file, 0o200);
+      const before = fs.statSync(file);
+      fs.promises.rename = (async () => {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' });
+      }) as typeof fs.promises.rename;
+      const output = await replacedFile(file);
+      fs.writeFileSync(writtenPath(output), 'new rows', { flag: writtenFlags(output) });
+      await commitFile(output);
+      const after = fs.statSync(file);
+      assert.deepEqual([after.ino, after.mode & 0o7777], [before.ino, 0o200]);
+      fs.chmodSync(file, 0o600);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'new rows');
+      assert.deepEqual(fs.readdirSync(dir), ['mounted.csv']);
+    }
+  );
+
+  // 3.x did not write a file that its owner cannot write: it is not replaced by one that can be written meanwhile.
+  test('a file that its owner cannot write is not replaced, nor written over', { skip: !posix }, async t => {
+    if (process.getuid?.() === 0) return t.skip('root writes any file');
+    for (const mode of [0o400, 0o444, 0o000]) {
+      for (const names of [1, 2]) {
+        const dir = tmpDir();
+        const file = path.join(dir, 'kept.csv');
+        fs.writeFileSync(file, 'old');
+        if (names === 2) fs.linkSync(file, path.join(dir, 'other.csv'));
+        fs.chmodSync(file, mode);
+        const before = fs.statSync(file);
+        const output = await replacedFile(file);
+        assert.equal(fs.statSync(writtenPath(output)).mode & 0o7777, mode);
+        await assert.rejects(open(writtenPath(output), writtenFlags(output)), { code: 'EACCES' });
+        assert.equal(discardFile(output), undefined);
+        const after = fs.statSync(file);
+        assert.deepEqual([after.ino, after.mode & 0o7777, after.size], [before.ino, mode, 3]);
+        assert.equal(fs.readdirSync(dir).length, names);
+      }
+    }
+  });
+
+  // (opened to be written only, a pipe that nobody reads waited for a reader, and the process with it, for ever)
+  test(
+    'written over, a pipe that cannot be read, put in the place of the file meanwhile, fails without waiting',
+    { skip: !posix },
+    async () => {
+      const dir = tmpDir();
+      const file = path.join(dir, 'out.csv');
+      fs.writeFileSync(file, 'old');
+      fs.linkSync(file, path.join(dir, 'other.csv'));
+      const output = await replacedFile(file);
+      assert.equal(output.overwrite, true);
+      fs.writeFileSync(writtenPath(output), 'new', { flag: writtenFlags(output) });
+      fs.rmSync(file);
+      execFileSync('mkfifo', ['-m', '200', file]);
+      // (if it waits, a reader lets it go on, and the test fail)
+      const reader = setTimeout(() => {
+        fs.chmodSync(file, 0o600);
+        fs.closeSync(fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK));
+      }, 5000);
+      try {
+        await assert.rejects(commitFile(output), { code: 'ENXIO' });
+      } finally {
+        clearTimeout(reader);
+      }
+      assert.ok(fs.statSync(file).isFIFO());
+      assert.equal(fs.readFileSync(path.join(dir, 'other.csv'), 'utf8'), 'old');
+      assert.deepEqual(fs.readdirSync(dir).sort(), ['other.csv', 'out.csv']);
+    }
+  );
+
   // Whether the write created the file was known by its absence before: a file that another process created
   // meanwhile was removed when the write failed.
   test('written in place, a file that another process creates meanwhile is not removed', async () => {

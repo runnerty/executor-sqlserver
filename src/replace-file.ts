@@ -59,6 +59,17 @@ const WRITE_IN_PLACE = ['EACCES', 'EPERM', 'ENAMETOOLONG'];
 
 const codeOf = (err: unknown): string | undefined => (err as NodeJS.ErrnoException)?.code;
 
+/**
+ * The permissions of the temporary file while it is written: the ones of the file it replaces and, when its owner
+ * can write it, that its owner can read it too. The temporary file is opened to be read and written (see
+ * writtenFlags), and it is read to be written over the file (see copyOver): with the exact permissions of a file
+ * that its owner can write and not read (0200, which 3.x opened to be written only) it could not be opened. Nothing
+ * is added for a file that its owner cannot write (0400, 0444): its temporary file cannot be opened to be written,
+ * and the file is not replaced (3.x did not write it either). The exact permissions are given back right before
+ * the temporary file takes the place of the file (see commit).
+ */
+const writtenMode = (mode: number): number => mode | ((mode & 0o200) << 1);
+
 // The paths of a descriptor of the process: /dev/stdin, /dev/stdout, /dev/stderr, /dev/fd/<n> and /proc/<pid>/fd/<n>
 // (/proc/self/fd/<n> too). Not anything else in /dev: a regular file in /dev/shm is replaced as any other one.
 const DESCRIPTOR = /^\/dev\/(std(in|out|err)$|fd\/)|^\/proc\/[^/]+\/fd\//;
@@ -117,12 +128,12 @@ async function isDescriptor(target: string): Promise<boolean> {
 }
 
 /**
- * Where a file is written: a new temporary file next to it (`<file>.<random>.tmp`), with the permissions, owner
- * and group of the file it replaces. Only a regular file, or a path where there is nothing, is replaced. Anything
- * else is written in place (`temporary` undefined): a pipe or a device, what is in /dev or /proc (/dev/stdout,
- * also when it is a file), a link that cannot be followed (one that points to nothing: the file it points to is
- * created), and a file whose temporary file cannot be created (a folder that cannot be written, with a file that
- * can).
+ * Where a file is written: a new temporary file next to it (`<file>.<random>.tmp`), with the permissions (see
+ * writtenMode), owner and group of the file it replaces. Only a regular file, or a path where there is nothing, is
+ * replaced. Anything else is written in place (`temporary` undefined): a pipe or a device, what is in /dev or /proc
+ * (/dev/stdout, also when it is a file), a link that cannot be followed (one that points to nothing: the file it
+ * points to is created), and a file whose temporary file cannot be created (a folder that cannot be written, with a
+ * file that can).
  */
 export async function replacedFile(target: string): Promise<ReplacedFile> {
   const output: ReplacedFile = { file: target, inPlace: true };
@@ -154,7 +165,8 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
   }
   const temporary = `${output.file}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    await fs.promises.writeFile(temporary, '', { flag: 'wx', mode: output.mode });
+    const mode = output.mode === undefined ? undefined : writtenMode(output.mode);
+    await fs.promises.writeFile(temporary, '', { flag: 'wx', mode });
   } catch (err) {
     if (!WRITE_IN_PLACE.includes(codeOf(err) as string)) throw err;
     // (there was no file: it is created here, unless another process has created it meanwhile)
@@ -167,7 +179,7 @@ export async function replacedFile(target: string): Promise<ReplacedFile> {
     // The new file has the permissions of the one it replaces: the mode given when a file is created loses what
     // the umask takes out, and its owner is the user of Runnerty.
     try {
-      await fs.promises.chmod(temporary, output.mode);
+      await fs.promises.chmod(temporary, writtenMode(output.mode));
     } catch (err) {
       await fs.promises.rm(temporary, { force: true }).catch(() => {});
       throw err;
@@ -220,12 +232,19 @@ async function commit(output: ReplacedFile, signal?: AbortSignal): Promise<void>
   if (!temporary) return;
   try {
     if (output.overwrite && (await copyOver(output, signal))) return;
+    // The file that takes the place has the exact permissions of the one it replaces, from the first moment: the
+    // ones that the temporary file was written with (see writtenMode) are taken out right before.
+    const mode = output.mode;
+    const exact = mode !== undefined && writtenMode(mode) !== mode;
+    if (exact) await fs.promises.chmod(temporary, mode);
     try {
       await fs.promises.rename(temporary, output.file);
       output.temporary = undefined;
       return;
     } catch (err) {
       if (!CANNOT_REPLACE.includes(codeOf(err) as string)) throw err;
+      // (the temporary file is read to be written over the file)
+      if (exact) await fs.promises.chmod(temporary, writtenMode(mode));
       // (a file that cannot be written either: the error of the rename)
       if (!(await copyOver(output, signal))) throw err;
     }
@@ -248,7 +267,7 @@ async function copyOver(output: ReplacedFile, signal?: AbortSignal): Promise<boo
   let written = false;
   try {
     try {
-      target = await fs.promises.open(output.file, 'r+');
+      target = await openToWrite(output.file);
     } catch (err) {
       if (['EACCES', 'EPERM', 'ENOENT'].includes(codeOf(err) as string)) return false;
       throw err;
@@ -296,6 +315,21 @@ async function copyOver(output: ReplacedFile, signal?: AbortSignal): Promise<boo
   } finally {
     await target?.close().catch(() => {});
     await source.close().catch(() => {});
+  }
+}
+
+/**
+ * Opens the file that is written over: to be read and written and, when the user cannot read it (a file that can be
+ * written and not read, which 3.x opened to be written only), to be written only. Then without waiting: a pipe that
+ * has been put in the place of the file meanwhile, and that nobody reads, fails (ENXIO) instead of waiting for a
+ * reader, and the process with it, which could not end.
+ */
+async function openToWrite(file: string): Promise<fs.promises.FileHandle> {
+  try {
+    return await fs.promises.open(file, 'r+');
+  } catch (err) {
+    if (codeOf(err) !== 'EACCES') throw err;
+    return fs.promises.open(file, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
   }
 }
 

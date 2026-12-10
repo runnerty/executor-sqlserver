@@ -682,7 +682,7 @@ describe('errors', () => {
     const kill: { main?: () => Promise<void> } = {};
     fs.promises.open = (async (target: fs.PathLike, flags?: string | number, mode?: fs.Mode) => {
       const handle = await open(target, flags, mode);
-      if (String(target) === file && flags === 'r+') {
+      if (String(target) === file && flags !== 'r') {
         const write = handle.write.bind(handle) as any;
         (handle as any).write = async (buffer: Buffer, offset: number, length: number, position: number) => {
           killed ??= kill.main?.();
