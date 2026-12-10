@@ -5,7 +5,7 @@
   <p align="center">Smart Processes Management</p>
 </p>
 
-[![NPM version][npm-image]][npm-url] [![Downloads][downloads-image]][npm-url] [![Dependency Status][david-badge]][david-badge-url]
+[![NPM version][npm-image]][npm-url] [![Downloads][downloads-image]][npm-url]
 <a href="#badge">
 <img alt="code style: prettier" src="https://img.shields.io/badge/code_style-prettier-ff69b4.svg">
 </a>
@@ -20,7 +20,7 @@ Through NPM. While Runnerty 4 is a prerelease, the version of the module for it 
 npm i @runnerty/executor-sqlserver@next
 ```
 
-Version 5 of this module is for Runnerty 4 (Node.js 24.15.0 or later). With Runnerty 3, install version 4: `npm i @runnerty/executor-sqlserver@4`.
+Version 5 of this module is for Runnerty 4 (Node.js `^24.15.0 || >=26.0.0`: 24.15.0 or a later 24, or 26 and later). With Runnerty 3, install version 4: `npm i @runnerty/executor-sqlserver@4`.
 
 You can also add modules to your project with the CLI of [runnerty] 4:
 
@@ -310,7 +310,5 @@ If the process executes more than one operation, it will be able to access its f
 [downloads-image]: https://img.shields.io/npm/dm/@runnerty/executor-sqlserver.svg
 [npm-url]: https://www.npmjs.com/package/@runnerty/executor-sqlserver
 [npm-image]: https://img.shields.io/npm/v/@runnerty/executor-sqlserver.svg
-[david-badge]: https://david-dm.org/runnerty/executor-sqlserver.svg
-[david-badge-url]: https://david-dm.org/runnerty/executor-sqlserver
 [config.json]: https://docs.runnerty.io/config/
 [plan.json]: https://docs.runnerty.io/plan/
